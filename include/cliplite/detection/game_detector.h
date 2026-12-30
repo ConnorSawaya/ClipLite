@@ -17,10 +17,15 @@ struct DetectedApp {
 // Observes the foreground window and produces a classified, human-named result.
 class GameDetector {
 public:
-    DetectedApp detect_foreground() const;
+    // Cheap enough to call every second: a program is only looked up again when
+    // another window, title or size shows up.
+    DetectedApp detect_foreground();
 
     // Human-readable name for an arbitrary window (used for tray status).
     static std::string display_name_for(const WindowInfo& win);
+
+private:
+    DetectedApp last_;
 };
 
 }  // namespace cliplite::detection

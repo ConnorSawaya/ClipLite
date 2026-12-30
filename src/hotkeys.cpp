@@ -23,6 +23,22 @@ std::string upper(std::string s) {
     return s;
 }
 
+struct NamedKey {
+    const char* name;
+    uint32_t vk;
+};
+constexpr NamedKey kMoreKeys[] = {
+    {"Num0", 0x60},         {"Num1", 0x61},          {"Num2", 0x62},      {"Num3", 0x63},
+    {"Num4", 0x64},         {"Num5", 0x65},          {"Num6", 0x66},      {"Num7", 0x67},
+    {"Num8", 0x68},         {"Num9", 0x69},          {"NumMultiply", 0x6A},
+    {"NumAdd", 0x6B},       {"NumSubtract", 0x6D},   {"NumDecimal", 0x6E},
+    {"NumDivide", 0x6F},    {"Pause", 0x13},         {"ScrollLock", 0x91},
+    {"Semicolon", 0xBA},    {"Equals", 0xBB},        {"Comma", 0xBC},     {"Minus", 0xBD},
+    {"Period", 0xBE},       {"Slash", 0xBF},         {"Backquote", 0xC0},
+    {"LeftBracket", 0xDB},  {"Backslash", 0xDC},     {"RightBracket", 0xDD},
+    {"Quote", 0xDE},
+};
+
 uint32_t key_to_vk(const std::string& name) {
     if (name.size() >= 2 && name[0] == 'F') {
         const int n = std::atoi(name.c_str() + 1);
@@ -41,9 +57,13 @@ uint32_t key_to_vk(const std::string& name) {
         {"PGDN", 0x22},       {"LEFT", 0x25},      {"RIGHT", 0x27},
         {"UP", 0x26},         {"DOWN", 0x28},      {"INSERT", 0x2D},
         {"DELETE", 0x2E},     {"PRINTSCREEN", 0x2C},
+        {"PAGEUP", 0x21},     {"PAGEDOWN", 0x22},  {"ARROWLEFT", 0x25},
+        {"ARROWRIGHT", 0x27}, {"ARROWUP", 0x26},   {"ARROWDOWN", 0x28},
     };
-    const auto it = special.find(name);
-    return it == special.end() ? 0 : it->second;
+    if (const auto it = special.find(name); it != special.end()) return it->second;
+    for (const auto& k : kMoreKeys)
+        if (upper(k.name) == name) return k.vk;
+    return 0;
 }
 
 std::string vk_to_key_name(uint32_t vk) {
@@ -58,8 +78,10 @@ std::string vk_to_key_name(uint32_t vk) {
         {0x28, "Down"},     {0x2D, "Insert"},    {0x2E, "Delete"},
         {0x2C, "PrintScreen"},
     };
-    const auto it = special.find(vk);
-    return it == special.end() ? std::string() : it->second;
+    if (const auto it = special.find(vk); it != special.end()) return it->second;
+    for (const auto& k : kMoreKeys)
+        if (k.vk == vk) return k.name;
+    return {};
 }
 
 }  // namespace

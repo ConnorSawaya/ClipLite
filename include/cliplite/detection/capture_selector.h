@@ -21,6 +21,7 @@ class CaptureSelector {
 public:
     explicit CaptureSelector(int focus_timeout_ms = 30000);
 
+    void set_focus_timeout(int ms) { focus_timeout_ms_ = ms; }
     CaptureSelection update(const DetectedApp& app, uint64_t now_ms);
     CaptureSelection selection() const { return sel_; }
 
