@@ -12,13 +12,10 @@ const toastEl = $("toast");
 let clips = [];
 let currentId = null;
 let toastTimer = 0;
-let pcOn = true;
-let micOn = true;
 let clipHotkey = "F8";
-let appView = "library";
+let replayLength = 60;
+let clipsLoaded = false;
 let libraryView = "grid";
-let captureStatus = null;
-let captureSettings = null;
 let sourceReady = false;
 const dialogStack = [];
 const backgroundInert = new Map();
@@ -41,7 +38,7 @@ function clipCard(id) {
 }
 
 function focusAppFallback() {
-  return [grid.querySelector(".card"), $("search"), $("nav-" + appView), $("btn-clipnow")]
+  return [grid.querySelector(".card"), $("search"), $("btn-clipnow")]
     .some((el) => focusVisible(el));
 }
 
@@ -152,28 +149,28 @@ function fmtSize(bytes) {
 }
 
 function clipTitle(clip) {
-  return clip.game || clip.file || clip.id || "Clip";
+  // Clips without a game carry the app's own name.
+  return clip.game === "ClipLite" ? "Desktop" : clip.game || clip.file || clip.id || "Clip";
 }
 
-function showAppView(view) {
-  const next = view === "capture" ? "capture" : "library";
-  const changed = next !== appView;
-  appView = next;
-  document.body.dataset.appView = appView;
-  closeMenus();
-  for (const mode of ["library", "capture"]) {
-    const page = $(mode + "-view");
-    const button = $("nav-" + mode);
-    if (page) {
-      page.classList.toggle("hidden", mode !== appView);
-      page.hidden = mode !== appView;
-    }
-    if (button) button.setAttribute("aria-pressed", String(mode === appView));
-  }
-  if (changed && appView === "capture") {
-    post({ cmd: "get_settings" });
-    post({ cmd: "list_sources" });
-  }
+// "Today 14:05", "Yesterday 21:30", "Mon 18:00", "Aug 22, 10:00"
+function fmtDate(clip) {
+  if (!clip.ts) return clip.date || "";
+  const when = new Date(clip.ts);
+  const day = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const days = Math.round((day(new Date()) - day(when)) / 86400000);
+  const time = when.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  if (days === 0) return "Today " + time;
+  if (days === 1) return "Yesterday " + time;
+  if (days > 1 && days < 7) return when.toLocaleDateString(undefined, { weekday: "short" }) + " " + time;
+  const sameYear = when.getFullYear() === new Date().getFullYear();
+  return when.toLocaleDateString(undefined, sameYear ? { month: "short", day: "numeric" } :
+    { month: "short", day: "numeric", year: "numeric" }) + ", " + time;
+}
+
+function fmtLength(seconds) {
+  if (seconds >= 120 && seconds % 60 === 0) return seconds / 60 + " minutes";
+  return seconds === 60 ? "minute" : seconds + " seconds";
 }
 
 function setLibraryView(view) {
@@ -185,38 +182,20 @@ function setLibraryView(view) {
   }
 }
 
-function updateCaptureSummary() {
-  const state = $("capture-state");
-  if (state) {
-    const known = captureStatus && typeof captureStatus.recording === "boolean";
-    state.textContent = known ? (captureStatus.recording ? "Recording" : "Idle") : "Loading status…";
-    state.dataset.state = known ? (captureStatus.recording ? "live" : "idle") : "unknown";
-  }
-  for (const [id, field, unit] of [
-    ["capture-replay", "replay", "s"],
-    ["capture-fps", "fps", "fps"],
-    ["capture-bitrate", "bitrate", "Mbps"]
-  ]) {
-    const element = $(id);
-    const value = captureSettings && captureSettings[field];
-    if (element) element.textContent = typeof value === "number" && Number.isFinite(value) && value > 0
-      ? value.toLocaleString() + " " + unit : "—";
-  }
+function updateSourceSummary() {
   const source = $("capture-source-summary");
-  if (source) {
-    let summary = "Loading source…";
-    if (sourceReady) {
-      if (srcMode === "window") {
-        summary = "Window · " + (srcWinTitle || srcWinExe || "No window selected");
-        if (srcWinTitle && srcWinExe) summary += " · " + srcWinExe;
-      } else {
-        const display = displays.find((item) => item.i === activeDisp);
-        summary = "Entire desktop · " + (display ? display.label : "Display " + (activeDisp + 1));
-      }
+  if (!source) return;
+  let summary = "Loading source…";
+  if (sourceReady) {
+    if (srcMode === "window") {
+      summary = "The area of this window, with anything in front of it. Waits while it is closed or minimized.";
+    } else {
+      const display = displays.find((item) => item.i === activeDisp);
+      summary = "Everything on "+ (display ? display.label : "Display " + (activeDisp + 1));
     }
-    source.textContent = summary;
-    source.title = summary;
   }
+  source.textContent = summary;
+  source.title = summary;
 }
 
 function selectSettingsPage(key, moveFocus = false) {
@@ -231,6 +210,8 @@ function selectSettingsPage(key, moveFocus = false) {
     pane.inert = !active;
   }
   $("settings-overlay").querySelector(".settings-panels").scrollTop = 0;
+  if (key === "audio") post({ cmd: "list_mics" });
+  if (key === "capture") post({ cmd: "list_sources" });
   if (moveFocus) focusVisible($("set-nav-" + key));
 }
 
@@ -249,7 +230,7 @@ function handlePlayerPlayFailure(error) {
   if (error.name === "NotAllowedError") {
     playerMediaState("paused", "Playback paused", "Choose Play clip to start playback.", true);
   } else {
-    playerMediaState("error", "Unable to play this clip", "Try again, or open the original file from More → Open folder.", true);
+    playerMediaState("error", "Unable to play this clip", "Try again, or open the original file from More → Show in folder.", true);
   }
 }
 
@@ -278,14 +259,14 @@ function updateLibrarySummary(visible, filtered) {
 function updateEmptyHotkey() {
   if ($("search").value.trim()) return;
   $("empty-sub").innerHTML = clipHotkey
-    ? `Press <kbd>${esc(clipHotkey)}</kbd> in game to save your first replay.`
-    : "Choose Clip Now to save your first replay.";
+    ? `Something good happened? Press <kbd>${esc(clipHotkey)}</kbd> and the last ${esc(fmtLength(replayLength))} land here.`
+    : `Choose Clip Now to save the last ${esc(fmtLength(replayLength))}.`;
 }
 
 function render() {
   const q = ($("search").value || "").trim().toLowerCase();
   const visible = clips.filter((c) =>
-    !q || ((c.game || "") + " " + (c.file || c.id)).toLowerCase().includes(q));
+    !q || (clipTitle(c) + " " + c.id).toLowerCase().includes(q));
   const sort = $("library-sort") ? $("library-sort").value : "newest";
   if (sort === "oldest") visible.reverse();
   else if (sort === "name") visible.sort((a, b) =>
@@ -295,18 +276,19 @@ function render() {
   const focusedCard = document.activeElement.closest && document.activeElement.closest(".card");
   const focusedId = focusedCard && focusedCard.dataset.id;
   grid.innerHTML = visible.map((c) => `
-    <button type="button" class="card" data-id="${esc(c.id)}" title="${esc(c.file || c.id || c.game || "Clip")}" aria-label="${esc("Play " + (c.game || c.file || c.id || "clip") + (c.dur ? ", " + c.dur : ""))}">
+    <div class="cell"><button type="button" class="card" data-id="${esc(c.id)}" title="${esc(c.file || c.id || c.game || "Clip")}" aria-label="${esc("Play " + clipTitle(c) + (c.dur ? ", " + c.dur : ""))}">
       <span class="thumbwrap">
         ${c.thumb
           ? `<img src="${esc(c.thumb)}" alt="" draggable="false" loading="lazy" decoding="async">`
           : `<span class="thumb-ph"><svg viewBox="0 0 24 24" width="34" height="34" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg></span>`}
+        <span class="play-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="20" height="20"><path fill="currentColor" d="M8.5 5.6v12.8a.8.8 0 0 0 1.2.7l10-6.4a.8.8 0 0 0 0-1.4l-10-6.4a.8.8 0 0 0-1.2.7Z"/></svg></span>
         <span class="badge">${esc(c.dur || "--:--")}</span>
       </span>
       <span class="card-meta">
-        <span class="card-title">${esc(c.game || c.file || c.id || "Clip")}</span>
-        <span class="card-sub">${esc(c.date)}${c.size ? " · " + fmtSize(c.size) : ""}</span>
+        <span class="card-title">${esc(clipTitle(c))}</span>
+        <span class="card-sub">${esc(fmtDate(c))}${c.size ? " · " + fmtSize(c.size) : ""}</span>
       </span>
-    </button>`).join("");
+    </button><button type="button" class="card-more" data-more="${esc(c.id)}" aria-label="${esc("Actions for " + clipTitle(c))}" aria-haspopup="true"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg></button></div>`).join("");
   if (focusedId && !focusVisible(clipCard(focusedId))) {
     focusAppFallback();
   }
@@ -315,7 +297,10 @@ function render() {
   empty.classList.toggle("hidden", visible.length !== 0);
   empty.classList.toggle("show", visible.length === 0);
   if (visible.length === 0) {
-    if (q) {
+    if (!clipsLoaded) {
+      $("empty-title").textContent = "Looking for clips…";
+      $("empty-sub").textContent = "";
+    } else if (q) {
       $("empty-title").textContent = "No matches";
       $("empty-sub").textContent = "Try a different search.";
     } else {
@@ -337,6 +322,7 @@ function handle(m) {
   switch (m.type) {
     case "clips":
       clips = m.clips || [];
+      clipsLoaded = true;
       render();
       break;
     case "status":
@@ -367,8 +353,8 @@ function handle(m) {
     }
     case "play_url": {
       const c = clips.find((x) => x.id === m.id);
-      $("pv-game").textContent = c ? (c.game || c.file || c.id || "Clip") : "Clip";
-      $("pv-sub").textContent = c ? `${c.date || ""} · ${c.dur || ""}` : "";
+      $("pv-game").textContent = c ? clipTitle(c) : "Clip";
+      $("pv-sub").textContent = c ? [fmtDate(c), c.dur, fmtSize(c.size)].filter(Boolean).join(" · ") : "";
       video.src = m.url;
       showDialog(overlay);
       video.play().catch(handlePlayerPlayFailure);
@@ -381,8 +367,6 @@ function handle(m) {
       closePlayer();
       break;
     case "settings":
-      captureSettings = m;
-      updateCaptureSummary();
       $("s-replay").value = m.replay;
       $("s-fps").value = m.fps;
       $("s-bitrate").value = m.bitrate;
@@ -390,6 +374,13 @@ function handle(m) {
       $("s-desktop").checked = !!m.desktop;
       $("s-mic").checked = !!m.mic;
       $("s-hotkey").value = m.hotkey || "(none)";
+      $("s-resolution").value = String(m.resolution);
+      if ($("s-resolution").selectedIndex < 0) $("s-resolution").value = "0";
+      setSlider("s-desktop-volume", m.desktop_volume);
+      setSlider("s-mic-volume", m.mic_volume);
+      $("clip-folder").textContent = m.folder || "";
+      showAudioRows();
+      showEstimate();
       $("s-startup").checked = !!m.startup;
       $("s-notify").checked = !!m.notifications;
       $("s-idlecap").checked = !!m.idlecap;
@@ -400,13 +391,13 @@ function handle(m) {
         if (!g.n) return;
         const row = document.createElement("div");
         row.className = "set-row";
-        row.innerHTML = `<label for="s-game-${i}">${esc(g.n)}</label><input id="s-game-${i}" type="checkbox" data-game="${esc(g.n)}">`;
+        row.innerHTML = `<label for="s-game-${i}">${esc(g.n)}</label><input id="s-game-${i}" class="switch" role="switch" type="checkbox" data-game="${esc(g.n)}">`;
         row.querySelector("input").checked = !!g.c;
         gl.appendChild(row);
       });
       if (!(m.games || []).length) {
         gl.innerHTML =
-          '<div class="blur-chip">No games seen yet — they appear here after you launch one.</div>';
+          '<p class="set-row set-empty">Games appear here after you have played them once.</p>';
       }
       break;
     case "displays":
@@ -429,6 +420,8 @@ function handle(m) {
     case "mics":
       micList = m.list || [];
       activeMicId = m.active || "";
+      $("mic-note").textContent = m.replaced && activeMicId
+        ? "The microphone you chose is not connected. This one is used until it is back." : "";
       renderMics();
       break;
     case "miclevels": {
@@ -447,28 +440,21 @@ function handle(m) {
 }
 
 function setStatus(st) {
-  captureStatus = st;
-  updateCaptureSummary();
   const chip = $("status-chip");
   const live = !!st.recording;
-  chip.className = "chip " + (live ? "live" : "idle");
-  $("status-text").textContent = live ? "Recording · " + (st.game || "Desktop") : "Idle";
-  document.title = live ? "ClipLite — recording" : "ClipLite";
+  chip.className = "chip " + (live ? "live" : st.problem ? "problem" : "idle");
+  $("status-text").textContent = st.text || "";
+  chip.title = st.text || "";
+  $("btn-clipnow").disabled = !live;
+  $("btn-clipnow").title = live ? "Save the latest replay" : st.text || "";
+  if (st.replay) replayLength = st.replay;
+  $("hotkey-note").textContent = st.hotkey_problem || "Works in every game and program";
+  $("hotkey-note").classList.toggle("danger", !!st.hotkey_problem);
   if (st.hotkey !== undefined) {
     clipHotkey = st.hotkey || "";
     $("hotkey-hint").textContent = clipHotkey;
-    $("hotkey-hint").classList.toggle("hidden", !clipHotkey);
+    $("hotkey-hint").classList.toggle("hidden", !clipHotkey || !!st.hotkey_problem);
     updateEmptyHotkey();
-  }
-  if (st.desktop !== undefined) {
-    pcOn = !!st.desktop;
-    $("aud-pc").classList.toggle("on", pcOn);
-    $("aud-pc").setAttribute("aria-pressed", String(pcOn));
-  }
-  if (st.mic !== undefined) {
-    micOn = !!st.mic;
-    $("aud-mic").classList.toggle("on", micOn);
-    $("aud-mic").setAttribute("aria-pressed", String(micOn));
   }
 }
 
@@ -487,18 +473,80 @@ function closePlayer() {
 }
 
 grid.addEventListener("click", (e) => {
+  const more = e.target.closest(".card-more");
+  if (more) {
+    e.stopPropagation();
+    const r = more.getBoundingClientRect();
+    return openCardMenu(more.dataset.more, r.right, r.bottom + 4, more);
+  }
   const card = e.target.closest(".card");
   if (!card) return;
   currentId = card.dataset.id;
   post({ cmd: "play", id: currentId });
 });
 
+grid.addEventListener("contextmenu", (e) => {
+  const cell = e.target.closest(".cell");
+  if (!cell) return;
+  e.preventDefault();
+  const card = cell.querySelector(".card");
+  // The menu key sends no useful position.
+  const r = card.getBoundingClientRect();
+  openCardMenu(card.dataset.id, e.clientX || r.left + 24, e.clientY || r.top + 24, card);
+});
+let cardMenuOwner = null;
+function openCardMenu(id, x, y, owner) {
+  closeMenus();
+  const menu = $("card-menu");
+  currentId = id;
+  cardMenuOwner = owner;
+  menu.classList.remove("hidden");
+  menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + "px";
+  menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + "px";
+  focusMenuItem(menu, "first");
+}
+$("card-menu").addEventListener("click", (e) => {
+  const btn = e.target.closest("button[data-act]");
+  if (!btn) return;
+  closeMenus(true);
+  clipAction(btn.dataset.act, currentId);
+});
+$("grid-wrap").addEventListener("scroll", () => {
+  if (!$("card-menu").classList.contains("hidden")) closeMenus();
+}, { passive: true });
+
+function clipAction(act, id) {
+  if (act === "rename") return openRename(id);
+  // Let go of the file first, or Windows will not move it.
+  if (act === "delete" && !overlay.classList.contains("hidden")) closePlayer();
+  post({ cmd: act, id });
+}
+let renameId = null;
+function openRename(id) {
+  renameId = id;
+  $("rename-input").value = id.replace(/\.mp4$/i, "");
+  $("rename-error").textContent = "";
+  showDialog($("rename-overlay"), $("rename-input"));
+  $("rename-input").select();
+}
+$("rename-cancel").addEventListener("click", () => hideDialog($("rename-overlay")));
+$("rename-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = $("rename-input").value.trim();
+  const bad = !name ? "Type a name first." :
+    /[<>:"/\\|?*]/.test(name) ? 'A name can\'t contain < > : " / \\ | ? *' :
+      clips.some((c) => c.id !== renameId && c.id.toLowerCase() === name.toLowerCase() + ".mp4")
+        ? "There already is a clip with that name." : "";
+  $("rename-error").textContent = bad;
+  if (bad) return;
+  hideDialog($("rename-overlay"));
+  if (!overlay.classList.contains("hidden")) closePlayer();
+  post({ cmd: "rename", id: renameId, name });
+});
+
 $("search").addEventListener("input", render);
 $("btn-clipnow").addEventListener("click", () => post({ cmd: "clip_now" }));
 $("btn-settings").addEventListener("click", openSettings);
-if ($("capture-settings")) $("capture-settings").addEventListener("click", openSettings);
-if ($("nav-library")) $("nav-library").addEventListener("click", () => showAppView("library"));
-if ($("nav-capture")) $("nav-capture").addEventListener("click", () => showAppView("capture"));
 if ($("library-sort")) $("library-sort").addEventListener("change", render);
 if ($("view-grid")) $("view-grid").addEventListener("click", () => setLibraryView("grid"));
 if ($("view-list")) $("view-list").addEventListener("click", () => setLibraryView("list"));
@@ -510,6 +558,49 @@ function openSettings() {
 function closeSettings() {
   hideDialog($("settings-overlay"));
 }
+const presets = {
+  low: { resolution: 720, fps: 30, bitrate: 6 },
+  balanced: { resolution: 1080, fps: 60, bitrate: 15 },
+  high: { resolution: 0, fps: 60, bitrate: 30 }
+};
+function setSlider(id, value) {
+  const input = $(id);
+  if (value !== undefined) input.value = value;
+  input.style.setProperty("--fill", input.value / input.max * 100 + "%");
+  document.querySelector(`output[for="${id}"]`).textContent = input.value + "%";
+}
+for (const id of ["s-desktop-volume", "s-mic-volume"]) $(id).addEventListener("input", () => setSlider(id));
+function showAudioRows() {
+  $("s-desktop-volume").disabled = !$("s-desktop").checked;
+  $("s-mic-volume").disabled = $("mic-pick").disabled = !$("s-mic").checked;
+}
+$("s-desktop").addEventListener("change", showAudioRows);
+$("s-mic").addEventListener("change", showAudioRows);
+function showEstimate() {
+  const seconds = parseInt($("s-replay").value, 10) || 0;
+  const mb = seconds * ((parseInt($("s-bitrate").value, 10) || 0) + 0.2) / 8;
+  const size = mb >= 1000 ? (mb / 1024).toFixed(1) + " GB" : Math.round(mb) + " MB";
+  $("s-estimate").textContent = `A clip takes up to ${size}. While recording, ClipLite keeps the same amount on your disk, not in memory.`;
+  document.querySelectorAll("[data-replay]").forEach((b) =>
+    b.setAttribute("aria-pressed", String(+b.dataset.replay === seconds)));
+}
+$("s-quality").addEventListener("change", () => {
+  const p = presets[$("s-quality").value];
+  if (p) for (const key of Object.keys(p)) $("s-" + key).value = String(p[key]);
+  showEstimate();
+});
+for (const id of ["s-resolution", "s-fps", "s-bitrate"]) $(id).addEventListener("input", () => {
+  const match = Object.keys(presets).find((name) => Object.entries(presets[name])
+    .every(([key, value]) => $("s-" + key).value === String(value)));
+  $("s-quality").value = match || "custom";
+  showEstimate();
+});
+$("s-replay").addEventListener("input", showEstimate);
+document.querySelectorAll("[data-replay]").forEach((b) => b.addEventListener("click", () => {
+  $("s-replay").value = b.dataset.replay;
+  showEstimate();
+}));
+$("open-folder").addEventListener("click", () => post({ cmd: "open_folder" }));
 $("set-close").addEventListener("click", closeSettings);
 $("set-cancel").addEventListener("click", closeSettings);
 $("set-save").addEventListener("click", () => {
@@ -520,10 +611,13 @@ $("set-save").addEventListener("click", () => {
     replay: parseInt(val("s-replay"), 10) || 60,
     fps: parseInt(val("s-fps"), 10) || 60,
     bitrate: parseInt(val("s-bitrate"), 10) || 15,
+    resolution: parseInt(val("s-resolution"), 10) || 0,
+    desktop_volume: parseInt(val("s-desktop-volume"), 10),
+    mic_volume: parseInt(val("s-mic-volume"), 10),
     quality: val("s-quality"),
     desktop: checked("s-desktop"),
     mic: checked("s-mic"),
-    hotkey: val("s-hotkey").trim() === "(none)" ? "" : val("s-hotkey").trim() || "F8",
+    hotkey: val("s-hotkey") === "(none)" ? "" : val("s-hotkey"),
     startup: checked("s-startup"),
     notifications: checked("s-notify"),
     idlecap: checked("s-idlecap"),
@@ -532,14 +626,13 @@ $("set-save").addEventListener("click", () => {
       .map((i) => `${i.dataset.game}=${i.checked ? 1 : 0}`)
       .join(",")
   });
-  post({ cmd: "get_settings" });
   closeSettings();
   showToast("Settings saved");
 });
 
 document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || e.key !== "Escape") return;
-  if (!srcMenu.classList.contains("hidden") || !micPop.classList.contains("hidden") || !$("pv-more-menu").classList.contains("hidden")) {
+  if (!$("card-menu").classList.contains("hidden") || !srcMenu.classList.contains("hidden") || !micPop.classList.contains("hidden") || !$("pv-more-menu").classList.contains("hidden")) {
     e.preventDefault();
     closeMenus(true);
     return;
@@ -548,6 +641,7 @@ document.addEventListener("keydown", (e) => {
   if (!active) return;
   e.preventDefault();
   if (active.overlay.id === "settings-overlay") closeSettings();
+  else if (active.overlay.id === "rename-overlay") hideDialog(active.overlay);
   else closePlayer();
 });
 overlay.querySelector(".player-actions").addEventListener("click", (e) => {
@@ -557,8 +651,7 @@ overlay.querySelector(".player-actions").addEventListener("click", (e) => {
   if (!act) return;
   closeMenus();
   if (act === "close") return closePlayer();
-  if (!currentId) return;
-  post({ cmd: act, id: currentId });
+  if (currentId) clipAction(act, currentId);
 });
 
 $("pv-more").addEventListener("click", () => {
@@ -573,7 +666,7 @@ video.addEventListener("canplay", () => playerMediaState("ready"));
 video.addEventListener("playing", () => playerMediaState("ready"));
 video.addEventListener("error", () => {
   if (!overlay.classList.contains("hidden") && video.error) {
-    playerMediaState("error", "Unable to play this clip", "Try again, or open the original file from More → Open folder.", true);
+    playerMediaState("error", "Unable to play this clip", "Try again, or open the original file from More → Show in folder.", true);
   }
 });
 $("pv-retry").addEventListener("click", () => {
@@ -606,14 +699,14 @@ srcMenu.id = "src-menu";
 srcMenu.tabIndex = -1;
 srcMenu.setAttribute("role", "group");
 srcMenu.setAttribute("aria-label", "Capture source");
-document.body.appendChild(srcMenu);
 const micPop = document.createElement("div");
 micPop.className = "popmenu hidden";
 micPop.id = "mic-pop";
 micPop.tabIndex = -1;
 micPop.setAttribute("role", "group");
 micPop.setAttribute("aria-label", "Microphones");
-document.body.appendChild(micPop);
+const settingsRoot = $("settings-overlay").querySelector(".settings-main");
+settingsRoot.append(srcMenu, micPop);
 const menuFocusRequest = new Map();
 $("src-btn").setAttribute("aria-controls", srcMenu.id);
 $("mic-pick").setAttribute("aria-controls", micPop.id);
@@ -656,6 +749,10 @@ function closeMenus(restoreFocus = false) {
   const open = !micPop.classList.contains("hidden") ? micPop :
     (!srcMenu.classList.contains("hidden") ? srcMenu :
       (!$("pv-more-menu").classList.contains("hidden") ? $("pv-more-menu") : null));
+  if (!$("card-menu").classList.contains("hidden")) {
+    $("card-menu").classList.add("hidden");
+    if (restoreFocus) focusVisible(cardMenuOwner);
+  }
   $("pv-more-menu").classList.add("hidden");
   $("pv-more").setAttribute("aria-expanded", "false");
   srcMenu.classList.add("hidden");
@@ -726,6 +823,7 @@ function bindMenuKeyboard(menu, trigger) {
 bindMenuKeyboard(srcMenu, $("src-btn"));
 bindMenuKeyboard(micPop, $("mic-pick"));
 bindMenuKeyboard($("pv-more-menu"), $("pv-more"));
+bindMenuKeyboard($("card-menu"), document.createElement("button"));
 window.addEventListener("resize", () => {
   if (!srcMenu.classList.contains("hidden")) anchorMenu(srcMenu, $("src-btn"));
   if (!micPop.classList.contains("hidden")) anchorMenu(micPop, $("mic-pick"));
@@ -733,8 +831,8 @@ window.addEventListener("resize", () => {
 document.addEventListener("click", (e) => {
   const path = e.composedPath();
   if (!e.target.closest("#src-btn") && !path.includes(srcMenu) &&
-      !e.target.closest(".mic-wrap") && !path.includes(micPop) &&
-      !e.target.closest(".player-more-wrap")) closeMenus();
+      !e.target.closest("#mic-pick") && !path.includes(micPop) &&
+      !e.target.closest(".player-more-wrap") && !path.includes($("card-menu"))) closeMenus();
 });
 
 $("src-btn").addEventListener("click", () => {
@@ -744,21 +842,6 @@ $("src-btn").addEventListener("click", () => {
   srcMenu.innerHTML = '<div class="empty">Loading…</div>';
   anchorMenu(srcMenu, $("src-btn"));
   srcMenu.focus({ preventScroll: true });
-});
-$("aud-pc").classList.toggle("on", true);
-$("aud-pc").setAttribute("aria-pressed", String(pcOn));
-$("aud-mic").setAttribute("aria-pressed", String(micOn));
-$("aud-pc").addEventListener("click", () => {
-  pcOn = !pcOn;
-  $("aud-pc").classList.toggle("on", pcOn);
-  $("aud-pc").setAttribute("aria-pressed", String(pcOn));
-  post({ cmd: "set_audio", desktop: pcOn, mic: micOn });
-});
-$("aud-mic").addEventListener("click", () => {
-  micOn = !micOn;
-  $("aud-mic").classList.toggle("on", micOn);
-  $("aud-mic").setAttribute("aria-pressed", String(micOn));
-  post({ cmd: "set_audio", desktop: pcOn, mic: micOn });
 });
 $("mic-pick").addEventListener("click", () => {
   if (!micPop.classList.contains("hidden")) return closeMenus(true);
@@ -777,7 +860,7 @@ function shortTitle(t) {
 function renderSrcMenu() {
   const remembered = rememberMenuFocus(srcMenu);
   const dispRows = displays.map((d) => `
-        <button type="button" class="mi sub ${srcMode === "display" && d.i === activeDisp ? "active" : ""}" data-disp="${d.i}" aria-pressed="${srcMode === "display" && d.i === activeDisp}">
+        <button type="button" class="mi ${srcMode === "display" && d.i === activeDisp ? "active" : ""}" data-disp="${d.i}" aria-pressed="${srcMode === "display" && d.i === activeDisp}">
           <span>${esc(d.label)}</span>${srcMode === "display" && d.i === activeDisp ? '<span aria-hidden="true">✓</span>' : ""}
         </button>`).join("");
   const winRows = srcWindows.length ? srcWindows.map((w, i) => {
@@ -790,15 +873,8 @@ function renderSrcMenu() {
         </button>`;
   }).join("") : '<div class="empty">No windows available.</div>';
   srcMenu.innerHTML =
-    `<button type="button" class="mi ${srcMode === "display" ? "active" : ""}" data-mode="display" aria-pressed="${srcMode === "display"}">
-       <span>Entire desktop</span>${srcMode === "display" ? '<span aria-hidden="true">✓</span>' : ""}
-     </button>` + dispRows +
-    `<div class="mhead">Window</div>` + winRows;
-  srcMenu.querySelectorAll("[data-mode]").forEach((el) =>
-    el.addEventListener("click", () => {
-      post({ cmd: "set_source", mode: "display", display: activeDisp });
-      closeMenus(true);
-    }));
+    `<div class="mhead">Whole display</div>` + dispRows +
+    `<div class="mhead">One window</div>` + winRows;
   srcMenu.querySelectorAll("[data-disp]").forEach((el) =>
     el.addEventListener("click", () => {
       activeDisp = parseInt(el.dataset.disp, 10) || 0;
@@ -815,7 +891,7 @@ function renderSrcMenu() {
   finishMenuRender(srcMenu, $("src-btn"), remembered);
 }
 function updateSrcLabel() {
-  updateCaptureSummary();
+  updateSourceSummary();
   if (srcMode === "window" && (srcWinTitle || srcWinExe)) {
     $("src-label").textContent = shortTitle(srcWinTitle || srcWinExe);
     return;
@@ -825,9 +901,10 @@ function updateSrcLabel() {
 }
 
 function renderMics() {
+  updateMicLabel();
   const remembered = rememberMenuFocus(micPop);
   micPop.innerHTML = micList.length
-    ? `<div class="empty" style="padding-bottom:4px">Speak to see levels · click to pick</div>` +
+    ? `<div class="mhead">Say something to see which one hears you</div>` +
       micList.map((m) => `
         <button type="button" class="mi ${m.id === activeMicId ? "active" : ""}" data-id="${esc(m.id)}" aria-pressed="${m.id === activeMicId}" title="${esc(m.name || m.id)}">
           <span class="microw ${m.id === activeMicId ? "sel" : ""}" data-id="${esc(m.id)}">
@@ -844,41 +921,81 @@ function renderMics() {
     }));
   finishMenuRender(micPop, $("mic-pick"), remembered);
 }
+function updateMicLabel() {
+  const label = $("mic-label");
+  if (!label) return;
+  const selected = micList.find((mic) => mic.id === activeMicId);
+  const value = selected ? selected.name : (micList.length ? "Current microphone" : "No microphones found");
+  label.textContent = value;
+  $("mic-pick").title = selected ? selected.name : value;
+}
+/* ---------------- Hotkey field ---------------- */
 const hkField = $("s-hotkey");
 let hkListening = false;
 hkField.addEventListener("focus", () => {
   hkListening = true;
-  hkField.placeholder = "Press keys… (Esc=cancel · Backspace=unbind)";
+  hkField.placeholder = "Press a key…";
+  hkField.dataset.before = hkField.value;
+  hkField.value = "";
   hkField.classList.add("listening");
+  $("hotkey-note").textContent = "Esc keeps the old one, Backspace turns it off";
+  post({ cmd: "hotkey_listen", on: true });  // or the current key would save a clip
 });
-function hkStop() {
+hkField.addEventListener("blur", () => {
+  if (!hkListening) return;
   hkListening = false;
+  if (!hkField.value) hkField.value = hkField.dataset.before;
   hkField.classList.remove("listening");
   hkField.placeholder = "Click to set";
-  hkField.blur();
+  post({ cmd: "hotkey_listen", on: false });
+  if (!hkField.dataset.hint) $("hotkey-note").textContent = "Works in every game and program";
+  delete hkField.dataset.hint;
+});
+// The key's place on the keyboard, in the names the app knows. Shift must not turn
+// "1" into "!".
+function hotkeyName(code) {
+  let m;
+  if ((m = /^Key([A-Z])$/.exec(code)) || (m = /^Digit(\d)$/.exec(code))) return m[1];
+  if ((m = /^Numpad(\d)$/.exec(code))) return "Num" + m[1];
+  if (/^F([1-9]|1\d|2[0-4])$/.test(code)) return code;
+  return {
+    Space: "Space", Enter: "Enter", Insert: "Insert", Delete: "Delete", Home: "Home", End: "End",
+    PageUp: "PageUp", PageDown: "PageDown", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left",
+    ArrowRight: "Right", PrintScreen: "PrintScreen", Pause: "Pause", ScrollLock: "ScrollLock",
+    NumpadAdd: "NumAdd", NumpadSubtract: "NumSubtract", NumpadMultiply: "NumMultiply",
+    NumpadDivide: "NumDivide", NumpadDecimal: "NumDecimal", Semicolon: "Semicolon",
+    Equal: "Equals", Comma: "Comma", Minus: "Minus", Period: "Period", Slash: "Slash",
+    Backquote: "Backquote", BracketLeft: "LeftBracket", Backslash: "Backslash",
+    BracketRight: "RightBracket", Quote: "Quote"
+  }[code] || "";
 }
-document.addEventListener("keydown", (e) => {
-  if (!hkListening) return;
+function onHotkey(e) {
+  if (!hkListening || e.key === "Tab") return;
   e.preventDefault();
   e.stopPropagation();
-  if (e.key === "Escape") return hkStop();
-  if (e.key === "Backspace") { hkField.value = "(none)"; return hkStop(); }
-  const parts = [];
-  if (e.ctrlKey) parts.push("Ctrl");
-  if (e.shiftKey) parts.push("Shift");
-  if (e.altKey) parts.push("Alt");
-  let k = e.key;
-  if (["Control", "Shift", "Alt", "Meta"].includes(k)) return;  // wait for the real key
-  if (k === " ") k = "Space";
-  else if (k.length === 1) k = k.toUpperCase();
-  parts.push(k);
-  hkField.value = parts.join("+");
-  hkStop();
-}, true);
+  if (e.key === "Escape") return hkField.blur();
+  if (e.key === "Backspace") { hkField.value = "(none)"; return hkField.blur(); }
+  if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;  // wait for the real key
+  const name = hotkeyName(e.code);
+  const bare = !e.ctrlKey && !e.altKey;
+  if (!name) {
+    $("hotkey-note").textContent = "That key can't be used. Try another one.";
+    return;
+  }
+  if (bare && !/^(F\d+|Num.+|Insert|Pause|ScrollLock|PrintScreen|PageUp|PageDown|Home|End)$/.test(name)) {
+    // It would no longer type anywhere.
+    $("hotkey-note").textContent = `Hold Ctrl or Alt together with ${name}.`;
+    return;
+  }
+  hkField.value = [e.ctrlKey && "Ctrl", e.shiftKey && "Shift", e.altKey && "Alt", name]
+    .filter(Boolean).join("+");
+  hkField.blur();
+}
+document.addEventListener("keydown", onHotkey, true);
+// Windows reports Print Screen only when it is released.
+document.addEventListener("keyup", (e) => { if (e.code === "PrintScreen") onHotkey(e); }, true);
 
-showAppView("library");
 setLibraryView("grid");
-updateCaptureSummary();
+updateSourceSummary();
 post({ cmd: "ready" });
-post({ cmd: "get_settings" });
-post({ cmd: "list_sources" });
+

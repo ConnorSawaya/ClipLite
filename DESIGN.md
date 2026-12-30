@@ -36,10 +36,10 @@ corner radius; small controls use compact 7–10px radii. Spacing follows small
 
 ## Layout
 
-- A transmitting command bar anchors the Library and Capture workspaces.
+- A transmitting command bar carries Library status, Clip Now, and Settings.
 - The library puts recordings first, with search, sorting, and layout controls above.
-- Capture, playback, and settings use the same graphite surfaces and compact
-  control language. The player keeps clip actions close to the video.
+- Recording, audio, and capture-source controls live in Settings alongside
+  general preferences. The player keeps clip actions close to the video.
 - Media remains the content plane; borders and light do the work of separating
   nearby controls.
 
@@ -53,8 +53,8 @@ settings.
 ## App icon
 
 `assets/web/clip-icon.svg` is the authored 64px mark. It pairs a graphite glass
-tile with a silver replay arrow and play shape. The Library header renders that
-SVG directly; `assets/cliplite.ico` contains the matching 16–256px Windows icon
-frames used by the native window, taskbar, tray, and Start Menu shortcut. Keep
-the ICO up to date when the SVG changes. CMake tracks the ICO as an input to the
-Windows resource object so an icon edit relinks the application.
+tile with a silver replay arrow and play shape. The interface keeps the mark out
+of its command bar; `assets/cliplite.ico` contains the matching 16–256px Windows
+icon frames used by the native window, taskbar, tray, and Start Menu shortcut.
+Keep the ICO up to date when the SVG changes. CMake tracks the ICO as an input to
+the Windows resource object so an icon edit relinks the application.

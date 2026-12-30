@@ -6,12 +6,14 @@ ClipLite is a lightweight Windows desktop recorder for instant replays. It keeps
 
 ## Features
 
-- **Instant replay buffer** — continuous desktop capture (DXGI Desktop Duplication) with a disk-backed ring of 10s MP4 segments.
+- **Instant replay buffer** — continuous desktop capture (DXGI Desktop Duplication) encoded on the graphics card into a ring of small files on disk. Saving a clip copies the encoded video, so it takes a fraction of a second and loses nothing.
 - **One-key save** — `Clip Now` hotkey (default `F8`) saves the last 60s (configurable).
 - **Game-aware naming** — executable + window title detection for readable clip names and thumbnails.
 - **Audio capture** — record desktop and microphone audio with the devices you choose.
 - **Library** — search, filter, sort, and play saved clips; rename, copy, reveal, or delete files.
 - **Desktop interface** — a compact command bar with Capture, Library, and Settings workspaces.
+- **Keeps itself running** — recording resumes by itself after a locked screen, sleep, a graphics driver reset, a lost sound device, or a full disk.
+- **Light in the background** — the browser behind the library window only exists while that window is open.
 - **System integration** — tray icon, global hotkey, startup toggle, notifications, single-instance guard.
 
 ## Requirements
@@ -67,11 +69,11 @@ cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Release -DCLIPLITE_ASAN=ON
 
 1. Launch `ClipLite.exe` — it sits in the tray and starts buffering.
 2. Press the hotkey (`F8` by default) or click **Clip Now** to save.
-3. Open **Library** to search or sort clips, then select one to play it. Use **More** for rename, copy, open-folder, and delete actions.
+3. Open **Library** to search or sort clips, then select one to play it. Use the **⋯** button on a clip (or right-click it) for rename, copy, open-folder, and delete actions.
 
 ### Settings
 
-Use **Capture** to choose a display/window, toggle PC or microphone audio, and choose a microphone. **Settings** separates Recording, Audio, Capture, and General controls, with Save settings available in every category. Replay length, FPS, bitrate, quality, per-game capture, startup, notifications, and the hotkey are stored at:
+Open **Settings → Capture** to choose a display or window and configure desktop or game capture. **Settings → Audio** controls desktop audio, microphone capture, and the microphone device. Recording quality and replay length are under **Settings → Recording**; startup, notifications, and the hotkey are under **Settings → General**. Capture source and microphone choices apply immediately; use **Save settings** for the remaining options. Preferences are stored at:
 
 - `%LOCALAPPDATA%\ClipLite\settings.ini`
 
@@ -84,6 +86,10 @@ cmake -E copy_directory assets/web build/web
 ```
 
 See `DESIGN.md` for the implemented visual system. System fonts and local SVG/CSS assets keep the interface independent of network services.
+
+### Command line
+
+`--open` shows the library, `--clip` saves a clip, and `--exit` closes the running copy. `--test-instance` starts a second, independent copy for testing; it uses the folders given by the `LOCALAPPDATA` and `USERPROFILE` environment variables.
 
 ## Storage
 

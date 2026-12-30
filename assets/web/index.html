@@ -11,19 +11,24 @@
 THESIS: A straightforward replay recorder with a compact local clip library.
 OWN-WORLD: User-confirmed Apple-style clear liquid glass; graphite working planes,
 silver optical rims, neutral controls, Segoe UI, and unfiltered recordings.
-STORY: Choose capture, save a replay, and play it from the library.
-FIRST VIEWPORT: A transmitting command bar above real media; a narrow game rail;
+STORY: Set recording options in Settings, save a replay, and play it from Library.
+FIRST VIEWPORT: A transmitting command bar above the full-width clip library;
 one compact library toolbar; Clip Now anchored in the command bar.
 FORM: The user's explicit Apple-style clear glass choice pins this direction;
 no corroborated seed roll is claimed. Control edges settle on press.
 FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
 -->
 <div class="app-shell">
-  <header class="commandbar glass" aria-label="ClipLite controls">
-    <nav class="workspace-nav" aria-label="Workspace">
-      <button id="nav-library" aria-pressed="true" aria-controls="library-view">Library</button>
-      <button id="nav-capture" aria-pressed="false" aria-controls="capture-view">Capture</button>
-    </nav>
+  <header id="topbar" class="commandbar glass" aria-label="ClipLite controls">
+    <div class="library-title"><h1>Library</h1><span id="library-count" aria-live="polite">Loading clips…</span><span id="library-storage"></span></div>
+    <div class="library-controls">
+      <div class="searchwrap" role="search"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg><input id="search" type="search" aria-label="Search clips" placeholder="Search clips" autocomplete="off" spellcheck="false"></div>
+      <label class="sort-control" for="library-sort"><span class="sr-only">Sort clips</span><select id="library-sort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="name">Name</option></select></label>
+      <div class="view-switch" role="group" aria-label="Clip layout">
+        <button id="view-grid" aria-pressed="true" aria-label="Grid view" title="Grid view"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></button>
+        <button id="view-list" aria-pressed="false" aria-label="List view" title="List view"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M9 5h12M9 12h12M9 19h12M3 5h2M3 12h2M3 19h2"/></svg></button>
+      </div>
+    </div>
     <div class="commandbar-actions">
       <span id="status-chip" class="chip idle" role="status" aria-live="polite"><span class="chip-dot" aria-hidden="true"></span><span id="status-text">Connecting</span></span>
       <button id="btn-clipnow" class="clipnow" title="Save the latest replay"><span class="rec-dot" aria-hidden="true"></span>Clip Now<kbd id="hotkey-hint">F8</kbd></button>
@@ -33,48 +38,9 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
   <div class="app-body">
     <div class="workspace">
       <section id="library-view" class="view-panel" aria-label="Library workspace">
-        <header id="topbar" class="workspace-header">
-          <div class="library-title"><h1>Library</h1><span id="library-count" aria-live="polite">Loading clips…</span><span id="library-storage"></span></div>
-          <div class="library-controls">
-            <div class="searchwrap" role="search"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg><input id="search" type="search" aria-label="Search clips" placeholder="Search clips" autocomplete="off" spellcheck="false"></div>
-            <label class="sort-control" for="library-sort"><span class="sr-only">Sort clips</span><select id="library-sort"><option value="newest">Newest first</option><option value="oldest">Oldest first</option><option value="name">Name</option></select></label>
-            <div class="view-switch" role="group" aria-label="Clip layout">
-              <button id="view-grid" aria-pressed="true" aria-label="Grid view" title="Grid view"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></button>
-              <button id="view-list" aria-pressed="false" aria-label="List view" title="List view"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M9 5h12M9 12h12M9 19h12M3 5h2M3 12h2M3 19h2"/></svg></button>
-            </div>
-          </div>
-        </header>
         <main id="grid-wrap">
           <section id="grid" aria-label="Saved clips"></section>
           <div id="empty" class="empty hidden"><svg viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="m10 8 6 4-6 4Z"/></svg><h2 id="empty-title">No clips yet</h2><p id="empty-sub">Use Clip Now to save your first replay.</p></div>
-        </main>
-      </section>
-      <section id="capture-view" class="view-panel hidden" aria-label="Capture workspace">
-        <header class="workspace-header"><div class="library-title"><h1>Capture</h1><span id="capture-state">Connecting to the recorder…</span></div></header>
-        <main class="capture-content">
-          <div class="capture-layout">
-            <section class="capture-source-panel" aria-labelledby="capture-source-title">
-              <h2 id="capture-source-title">Source &amp; audio</h2>
-              <p class="section-note">Choose what to record and the sound to keep.</p>
-              <label class="control-label" for="src-btn">Capture source</label>
-              <button id="src-btn" class="chipbtn source-control" title="Capture source" aria-expanded="false"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg><span id="src-label">Display</span><svg class="caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button>
-              <p id="capture-source-summary" class="source-detail">Choose a display or a window to record.</p>
-              <div class="capture-audio-section">
-                <h3 id="capture-audio-title">Audio</h3>
-                <div class="capture-audio-controls" role="group" aria-labelledby="capture-audio-title">
-                  <button id="aud-pc" class="chipbtn tgl on" aria-pressed="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9ZM17 8a6 6 0 0 1 0 8M19 4a11 11 0 0 1 0 16"/></svg>PC audio</button>
-                  <span class="mic-wrap"><button id="aud-mic" class="chipbtn tgl on" aria-pressed="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></svg>Microphone</button><button id="mic-pick" class="chipbtn caretbtn" title="Choose microphone" aria-label="Choose microphone" aria-expanded="false"><svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button></span>
-                </div>
-                <p class="section-note">Desktop and microphone audio are saved with each clip.</p>
-              </div>
-            </section>
-            <section class="capture-config" aria-labelledby="capture-recording-title">
-              <h2 id="capture-recording-title">Recording</h2>
-              <dl class="capture-specs"><div><dt>Replay length</dt><dd id="capture-replay">—</dd></div><div><dt>Target frame rate</dt><dd id="capture-fps">—</dd></div><div><dt>Target bitrate</dt><dd id="capture-bitrate">—</dd></div></dl>
-              <button id="capture-settings" class="btn-secondary">Recording settings</button>
-              <p class="section-note">Replay length, quality, and shortcuts.</p>
-            </section>
-          </div>
         </main>
       </section>
     </div>
@@ -101,7 +67,7 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
           <div id="pv-more-menu" class="popmenu player-more-menu hidden" role="group" aria-label="File actions">
             <button data-act="rename" class="mi">Rename</button>
             <button data-act="copy" class="mi">Copy file</button>
-            <button data-act="open" class="mi">Open folder</button>
+            <button data-act="open" class="mi">Show in folder</button>
             <button data-act="delete" class="mi danger">Delete clip</button>
           </div>
         </div>
@@ -128,39 +94,72 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
     <div class="settings-panels">
     <section id="settings-recording" class="set-group" data-settings-panel="recording" role="tabpanel" aria-labelledby="set-nav-recording">
     <h2 class="set-section">Recording</h2>
-    <div class="set-row"><label for="s-replay">Replay length (seconds)</label><input id="s-replay" type="number" min="5" max="7200"></div>
-    <div class="set-row"><label for="s-fps">Frames per second</label><input id="s-fps" type="number" min="1" max="240"></div>
-    <div class="set-row"><label for="s-bitrate">Bitrate (Mbps)</label><input id="s-bitrate" type="number" min="1" max="200"></div>
-    <div class="set-row"><label for="s-quality">Quality preset</label>
-      <select id="s-quality">
-        <option value="low">Low</option>
-        <option value="balanced">Balanced</option>
-        <option value="high">High</option>
-        <option value="custom">Custom</option>
-      </select>
+    <div class="set-box">
+      <div class="set-row"><label for="s-replay">Replay length<small>How much of the past a clip keeps</small></label><span class="with-unit"><input id="s-replay" type="number" min="5" max="7200"><span>seconds</span></span></div>
+      <div class="set-row chips" role="group" aria-label="Common replay lengths"><button type="button" data-replay="30">30 s</button><button type="button" data-replay="60">1 min</button><button type="button" data-replay="120">2 min</button><button type="button" data-replay="300">5 min</button><button type="button" data-replay="600">10 min</button></div>
     </div>
+    <div class="set-box">
+      <div class="set-row"><label for="s-quality">Quality</label>
+        <select id="s-quality">
+          <option value="low">Small files</option>
+          <option value="balanced">Balanced</option>
+          <option value="high">Sharpest</option>
+          <option value="custom">Custom</option>
+        </select>
+      </div>
+      <div class="set-row"><label for="s-resolution">Resolution</label>
+        <select id="s-resolution">
+          <option value="720">720p</option>
+          <option value="1080">1080p</option>
+          <option value="1440">1440p</option>
+          <option value="2160">4K</option>
+          <option value="0">Same as screen</option>
+        </select>
+      </div>
+      <div class="set-row"><label for="s-fps">Frames per second</label><input id="s-fps" type="number" min="1" max="240"></div>
+      <div class="set-row"><label for="s-bitrate">Bitrate</label><span class="with-unit"><input id="s-bitrate" type="number" min="1" max="200"><span>Mbps</span></span></div>
+    </div>
+    <p id="s-estimate" class="set-note"></p>
     </section>
 
     <section id="settings-audio" class="set-group hidden" data-settings-panel="audio" role="tabpanel" aria-labelledby="set-nav-audio">
     <h2 class="set-section">Audio</h2>
-    <div class="set-row"><label for="s-desktop">Desktop audio</label><input id="s-desktop" type="checkbox"></div>
-    <div class="set-row"><label for="s-mic">Microphone</label><input id="s-mic" type="checkbox"></div>
-    <p class="set-note">These switches apply to new clips.</p>
+    <div class="set-box">
+      <div class="set-row"><label for="s-desktop">Desktop sound<small>Everything you hear</small></label><input id="s-desktop" class="switch" type="checkbox" role="switch"></div>
+      <div class="set-row"><label for="s-desktop-volume">Volume in clips</label><span class="slider"><input id="s-desktop-volume" type="range" min="0" max="200" step="5"><output for="s-desktop-volume"></output></span></div>
+    </div>
+    <div class="set-box">
+      <div class="set-row"><label for="s-mic">Microphone<small>Your voice</small></label><input id="s-mic" class="switch" type="checkbox" role="switch"></div>
+      <div class="set-row"><label for="mic-pick">Device</label><button id="mic-pick" class="btn-secondary mic-device-picker" type="button" title="Choose microphone" aria-label="Choose microphone" aria-expanded="false"><span id="mic-label">Choose microphone</span><svg class="caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button></div>
+      <div class="set-row"><label for="s-mic-volume">Volume in clips</label><span class="slider"><input id="s-mic-volume" type="range" min="0" max="200" step="5"><output for="s-mic-volume"></output></span></div>
+    </div>
+    <p id="mic-note" class="set-note"></p>
     </section>
 
     <section id="settings-capture" class="set-group hidden" data-settings-panel="capture" role="tabpanel" aria-labelledby="set-nav-capture">
-    <h2 class="set-section">Capture sources</h2>
-    <div class="set-row"><label for="s-gamesmaster">Auto-detect games</label><input id="s-gamesmaster" type="checkbox"></div>
-    <div class="set-row"><label for="s-idlecap">Capture desktop</label><input id="s-idlecap" type="checkbox"></div>
-    <div class="set-sub">Games</div>
-    <div id="s-gamelist"></div>
+    <h2 class="set-section">Capture</h2>
+    <div class="set-box">
+      <div class="set-row"><label for="src-btn">Source<small id="capture-source-summary">Choose a display or a window to record.</small></label>
+      <button id="src-btn" class="btn-secondary mic-device-picker" type="button" title="Capture source" aria-expanded="false"><span id="src-label">Display</span><svg class="caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg></button></div>
+    </div>
+    <div class="set-box">
+      <div class="set-row"><label for="s-idlecap">Record all the time<small>Off: only while a game is running</small></label><input id="s-idlecap" class="switch" type="checkbox" role="switch"></div>
+      <div class="set-row"><label for="s-gamesmaster">Record games automatically</label><input id="s-gamesmaster" class="switch" type="checkbox" role="switch"></div>
+    </div>
+    <h3 class="set-sub">Games</h3>
+    <div id="s-gamelist" class="set-box"></div>
     </section>
 
     <section id="settings-general" class="set-group hidden" data-settings-panel="general" role="tabpanel" aria-labelledby="set-nav-general">
     <h2 class="set-section">General</h2>
-    <div class="set-row"><label for="s-hotkey">Save clip hotkey</label><input id="s-hotkey" type="text" spellcheck="false" readonly placeholder="Click to set"></div>
-    <div class="set-row"><label for="s-startup">Start with Windows</label><input id="s-startup" type="checkbox"></div>
-    <div class="set-row"><label for="s-notify">Notifications</label><input id="s-notify" type="checkbox"></div>
+    <div class="set-box">
+      <div class="set-row"><label for="s-hotkey">Save clip hotkey<small id="hotkey-note">Works in every game and program</small></label><input id="s-hotkey" type="text" spellcheck="false" readonly placeholder="Click to set"></div>
+      <div class="set-row"><label for="s-startup">Start with Windows</label><input id="s-startup" class="switch" type="checkbox" role="switch"></div>
+      <div class="set-row"><label for="s-notify">Notifications</label><input id="s-notify" class="switch" type="checkbox" role="switch"></div>
+    </div>
+    <div class="set-box">
+      <div class="set-row"><label for="open-folder">Clip folder<small id="clip-folder"></small></label><button id="open-folder" class="btn-secondary" type="button">Open folder</button></div>
+    </div>
     </section>
     </div>
     </div>
@@ -170,6 +169,23 @@ FINISH: unreviewed and undocumented is unfinished; this build ends with the fini
       <button id="set-save" class="btn-primary">Save settings</button>
     </div>
   </div>
+</div>
+
+<div id="rename-overlay" class="overlay hidden" role="presentation">
+  <form id="rename-form" class="ask-card" role="dialog" aria-modal="true" aria-labelledby="rename-title" tabindex="-1">
+    <strong id="rename-title">Rename clip</strong>
+    <input id="rename-input" type="text" maxlength="150" spellcheck="false" autocomplete="off" aria-label="New name">
+    <p id="rename-error" class="ask-error" role="alert"></p>
+    <div class="set-actions"><button id="rename-cancel" type="button" class="btn-secondary">Cancel</button><button type="submit" class="btn-primary">Rename</button></div>
+  </form>
+</div>
+
+<div id="card-menu" class="popmenu hidden" role="group" aria-label="Clip actions" tabindex="-1">
+  <button data-act="play" class="mi">Play</button>
+  <button data-act="copy" class="mi">Copy file</button>
+  <button data-act="rename" class="mi">Rename</button>
+  <button data-act="open" class="mi">Show in folder</button>
+  <button data-act="delete" class="mi danger">Delete</button>
 </div>
 
 <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
