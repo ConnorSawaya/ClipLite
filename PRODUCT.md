@@ -4,17 +4,15 @@
 
 ## Platform
 
-web
+windows
 
-The interface is local HTML, CSS, and JavaScript inside a native Windows C++20
-application using WebView2. It is a desktop app; this record's `web` value describes
-the interface technology, not a hosted website.
+The interface is drawn with Direct2D by a native Windows C++20 application.
 
 ## Product Purpose
 
 Keep a rolling screen and audio replay buffer, save recent footage on demand,
 and make saved clips easy to find and play. These capabilities are documented
-in README.md and implemented by the native message bridge.
+in README.md and implemented natively.
 
 ## Operating Context
 
@@ -26,7 +24,7 @@ and microphone picker. Recordings and audio metadata stay on disk.
 
 - Save recent footage with Clip Now or the configured global hotkey.
 - Search and play the local library; rename, copy, reveal, or delete clips.
-- Preserve the `window.chrome.webview.postMessage` / `window.__onNative` contract.
+- With the library open the app stays below 100 MB of RAM (the user's request).
 - Use local assets and Windows system fonts; no network dependency for the UI.
 - Visual work must keep media preview geometry and recording behavior intact.
 
@@ -43,8 +41,7 @@ quiet. This is a confirmed appearance preference.
 
 ## Evidence on Hand
 
-README.md, assets/web/, src/ui/webview_window.cpp, src/ui/settings_window.cpp,
-and the user's installed Windows application. Clip thumbnails are actual local
+README.md, src/ui/, and the user's installed Windows application. Clip thumbnails are actual local
 recordings supplied by the native host; the UI must not replace them with samples.
 
 ## Open Decisions

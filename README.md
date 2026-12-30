@@ -2,7 +2,7 @@
 
 ClipLite is a lightweight Windows desktop recorder for instant replays. It keeps a rolling buffer of your screen and audio in the background, saves the last N seconds on demand, and gives you a simple local library for finding and playing clips.
 
-> Native stack: C++20 / CMake / Ninja / MSVC, Win32 + WebView2, Media Foundation H.264/AAC. The UI is a local WebView, not a browser React site.
+> Native stack: C++20 / CMake / Ninja / MSVC, Win32 + Direct2D, Media Foundation H.264/AAC. The window is drawn by ClipLite itself; there is no browser in it.
 
 ## Features
 
@@ -13,14 +13,13 @@ ClipLite is a lightweight Windows desktop recorder for instant replays. It keeps
 - **Library** — search, filter, sort, and play saved clips; rename, copy, reveal, or delete files.
 - **Desktop interface** — a compact command bar with Capture, Library, and Settings workspaces.
 - **Keeps itself running** — recording resumes by itself after a locked screen, sleep, a graphics driver reset, a lost sound device, or a full disk.
-- **Light in the background** — the browser behind the library window only exists while that window is open.
+- **Light in the background** — about 15 MB of RAM in the tray and 40 to 50 MB with the library open. What the window needs is given back when it closes.
 - **System integration** — tray icon, global hotkey, startup toggle, notifications, single-instance guard.
 
 ## Requirements
 
 - Windows 10/11 x64 (process loopback needs build 20348+)
 - MSVC 2022 Build Tools + Windows SDK + CMake 3.21+ + Ninja
-- WebView2 Runtime (Evergreen)
 - GPU with Media Foundation H.264 (hardware preferred, software fallback)
 - Unlocked interactive desktop for capture; default audio endpoint for loopback; mic if mic capture is enabled
 
@@ -79,13 +78,14 @@ Open **Settings → Capture** to choose a display or window and configure deskto
 
 ### Editing the interface
 
-The local WebView assets are in `assets/web/`. Installation copies these files directly. When running `build/ClipLite.exe` after a web-only change that does not relink the app, refresh its asset directory:
+The window is in `src/ui/`. Every frame is drawn anew from the current state, and each control adds itself to the list that mouse, keyboard and screen readers use:
 
-```powershell
-cmake -E copy_directory assets/web build/web
-```
+- `window.cpp` — life of the window, messages, when to draw
+- `window_library.cpp`, `window_settings.cpp` — the pages, player and dialogs
+- `window_parts.cpp`, `window_input.cpp` — buttons, fields, menus; mouse and keys
+- `canvas.cpp`, `clip_player.cpp`, `accessibility.cpp` — Direct2D, video, UI Automation
 
-See `DESIGN.md` for the implemented visual system. System fonts and local SVG/CSS assets keep the interface independent of network services.
+See `DESIGN.md` for the visual system. The earlier browser window (`assets/web/`, `src/ui/webview_window.cpp`, `third_party/webview2/`) is no longer built.
 
 ### Command line
 
@@ -105,7 +105,6 @@ All capture and rendering happens locally on your machine. ClipLite does not upl
 ## Troubleshooting
 
 - **No clips yet** — run with an unlocked desktop and default audio endpoint available; press the hotkey and check `%USERPROFILE%\Videos\ClipLite`.
-- **WebView stays blank** — install/upgrade the WebView2 Evergreen Runtime and restart the app.
 - **Mic silent** — check Windows Sound → Input, and the in-app mic picker/level meter.
 - **File locked during test** — close any open file handle to the clip before deleting it; the app releases the file on `Finalize()`.
 - **Locked test binary on rebuild** — a running `cliplite_dxgi_test.exe` or `ClipLite.exe` can hold the file; stop the process and rebuild.
@@ -120,4 +119,4 @@ MIT — see `LICENSE`. Third-party notices in `THIRD_PARTY_NOTICES.md`. WebView2
 
 ## Contributing
 
-Issues and pull requests are welcome. Keep changes focused, preserve the WebView message contract (`window.chrome.webview.postMessage` <-> `window.__onNative`), and include a clear description of the change and its manual verification. Run `cmake --build build && ctest --test-dir build --output-on-failure` before submitting.
+Issues and pull requests are welcome. Keep changes focused, keep every control reachable by keyboard and named for screen readers, and include a clear description of the change and its manual verification. Run `cmake --build build && ctest --test-dir build --output-on-failure` before submitting.

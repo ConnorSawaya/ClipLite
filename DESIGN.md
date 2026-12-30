@@ -14,13 +14,13 @@ Light mode has not been confirmed as a product preference.
 
 | Role | Value | Source |
 | --- | --- | --- |
-| Workspace | `#141518` | `--bg` in `assets/web/app.css` |
-| Panel | `#1e2025` | `--panel` |
-| Primary text | `#f3f4f6` | `--text` |
-| Secondary text | `#b8bcc5` | `--muted` |
-| Accent | `#c4dff7` | `--accent` |
-| Danger | `#ffa1a7` | `--danger` |
-| Success | `#a7dfbd` | `--ok` |
+| Workspace | `#141518` | `Palette::bg` in `src/ui/window_impl.h` |
+| Panel | `#1e2025` | `panel` |
+| Primary text | `#f3f4f6` | `text` |
+| Secondary text | `#b8bcc5` | `muted` |
+| Accent | `#c4dff7` | `accent` |
+| Danger | `#ffa1a7` | `danger` |
+| Success | `#a7dfbd` | `ok` |
 
 Glass controls use a pale neutral gradient and an inset silver optical rim. The
 rim stays at the edge of the surface. Focus uses the accent color, and reduced
@@ -45,8 +45,8 @@ corner radius; small controls use compact 7–10px radii. Spacing follows small
 
 ## Motion and input
 
-State changes use the shared `--ease` curve from `assets/web/app.css`. Controls
-settle on press and use the accent outline for keyboard focus. The interface
+State changes ease out through `Impl::anim` in `src/ui/window_parts.cpp`. Controls
+darken on press and use the accent outline for keyboard focus. The interface
 respects reduced-motion, reduced-transparency, and Windows forced-colors
 settings.
 
