@@ -1,5 +1,6 @@
 # Installs or updates ClipLite for the current user. No administrator rights needed.
-#   irm https://raw.githubusercontent.com/ConnorSawaya/ClipLite/master/install.ps1 | iex
+# Works in Command Prompt and in PowerShell:
+#   powershell -NoProfile -Command "irm https://raw.githubusercontent.com/ConnorSawaya/ClipLite/master/install.ps1 | iex"
 # It downloads the latest release from GitHub, checks it, puts it in
 # %LOCALAPPDATA%\Programs\ClipLite, adds a Start Menu shortcut and starts it.
 # Settings and clips are never touched.
@@ -31,7 +32,10 @@
         Invoke-WebRequest "$from/ClipLite.exe.sha256" -OutFile $sums -UseBasicParsing
         $expected = ((Get-Content $sums -Raw).Trim() -split '\s+')[0]
         Remove-Item $sums
-        if ((Get-FileHash $new -Algorithm SHA256).Hash -ne $expected) {
+        # Not Get-FileHash: Windows PowerShell can't load it when it was started from PowerShell 7.
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $actual = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($new))) -replace '-'
+        if ($actual -ne $expected) {
             throw 'The download is damaged. Please run the command again.'
         }
 

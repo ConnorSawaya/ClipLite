@@ -1,18 +1,20 @@
 # ClipLite
 
+**Install:** paste this into Command Prompt or PowerShell and press Enter.
+
+```powershell
+powershell -NoProfile -Command "irm https://raw.githubusercontent.com/ConnorSawaya/ClipLite/master/install.ps1 | iex"
+```
+
+That is all: it downloads ClipLite, installs it and starts it. No administrator rights are needed, and there is nothing to set up. ClipLite then keeps itself up to date.
+
 ClipLite is a lightweight Windows desktop recorder for instant replays. It keeps a rolling buffer of your screen and audio in the background, saves the last N seconds on demand, and gives you a simple local library for finding and playing clips.
 
 > Native stack: C++20 / CMake / Ninja / MSVC, Win32 + Direct2D, Media Foundation H.264/AAC. The window is drawn by ClipLite itself; there is no browser in it.
 
 ## Install
 
-Open PowerShell and run:
-
-```powershell
-irm https://raw.githubusercontent.com/ConnorSawaya/ClipLite/master/install.ps1 | iex
-```
-
-It downloads the [latest release](https://github.com/ConnorSawaya/ClipLite/releases/latest), adds ClipLite to the Start Menu and starts it. No administrator rights are needed. ClipLite records while a game runs; press `F8` to save a clip. To record at any time, turn on **Settings → Capture → Record all the time**.
+The command at the top of this page downloads the [latest release](https://github.com/ConnorSawaya/ClipLite/releases/latest), adds ClipLite to the Start Menu and starts it. ClipLite records while a game runs; press `F8` to save a clip. To record at any time, turn on **Settings → Capture → Record all the time**.
 
 ### Updates
 
