@@ -4,6 +4,18 @@ ClipLite is a lightweight Windows desktop recorder for instant replays. It keeps
 
 > Native stack: C++20 / CMake / Ninja / MSVC, Win32 + Direct2D, Media Foundation H.264/AAC. The window is drawn by ClipLite itself; there is no browser in it.
 
+## Install
+
+Open PowerShell and run:
+
+```powershell
+irm https://raw.githubusercontent.com/ConnorSawaya/ClipLite/master/install.ps1 | iex
+```
+
+It downloads the [latest release](https://github.com/ConnorSawaya/ClipLite/releases/latest), adds ClipLite to the Start Menu and starts it. No administrator rights are needed. ClipLite records while a game runs; press `F8` to save a clip. To record at any time, turn on **Settings → Capture → Record all the time**. Run the same command again to update: your settings and clips stay.
+
+To remove it, turn off starting with Windows in **Settings → General**, quit ClipLite from its tray icon, then delete `%LOCALAPPDATA%\Programs\ClipLite` and the Start Menu shortcut.
+
 ## Features
 
 - **Instant replay buffer** — continuous desktop capture (DXGI Desktop Duplication) encoded on the graphics card into a ring of small files on disk. Saving a clip copies the encoded video, so it takes a fraction of a second and loses nothing.
@@ -18,12 +30,12 @@ ClipLite is a lightweight Windows desktop recorder for instant replays. It keeps
 
 ## Requirements
 
-- Windows 10/11 x64 (process loopback needs build 20348+)
-- MSVC 2022 Build Tools + Windows SDK + CMake 3.21+ + Ninja
+- Windows 10/11 x64
 - GPU with Media Foundation H.264 (hardware preferred, software fallback)
 - Unlocked interactive desktop for capture; default audio endpoint for loopback; mic if mic capture is enabled
+- Only to build it yourself: MSVC 2022 Build Tools + Windows SDK + CMake 3.21+ + Ninja
 
-## Quick start
+## Build from source
 
 ### Install from a local build
 
