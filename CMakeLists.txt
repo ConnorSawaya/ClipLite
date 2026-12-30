@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Build the C++ runtime in, so ClipLite.exe runs on a PC without the Visual C++
+# Redistributable. install.ps1 relies on this.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 # Avoid the min/max macros from <windows.h> clashing with std::min/std::max.
 add_compile_definitions(NOMINMAX)
 
