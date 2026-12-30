@@ -21,7 +21,6 @@ add_library(cliplite_core STATIC
     src/config.cpp
     src/util/string.cpp
     src/hotkeys.cpp
-    src/replay/ring_buffer.cpp
     src/replay/clip_layout.cpp
     src/encoder/h264_bitstream.cpp
     src/audio/timeline_mixer.cpp
@@ -48,17 +47,16 @@ add_library(cliplite_media STATIC
     src/graphics/d3d11_device.cpp
     src/graphics/frame_converter.cpp
     src/encoder/media_foundation.cpp
-    src/audio/wasapi_loopback.cpp
-    src/audio/wasapi_mic.cpp
     src/encoder/h264_encoder.cpp
     src/encoder/aac_encoder.cpp
     src/graphics/nv12_converter.cpp
-    src/replay/packet_ring.cpp
+    src/audio/audio_input.cpp
     src/audio/pcm_decode.cpp
     src/audio/session_monitor.cpp
     src/audio/process_loopback.cpp
     src/capture/dxgi_capture.cpp
     src/replay/clip_remux.cpp
+    src/replay/packet_ring.cpp
     src/replay/replay_recorder.cpp
     src/replay/recovery.cpp
     src/detection/game_namer.cpp
@@ -93,8 +91,8 @@ add_executable(cliplite_app WIN32
     src/app/main.cpp
     src/app/tray.cpp
     src/app/startup.cpp
+    src/app/recorder_service.cpp
     src/ui/webview_window.cpp
-    src/ui/settings_window.cpp
     assets/cliplite.rc
 )
 set_source_files_properties(assets/cliplite.rc PROPERTIES
@@ -137,7 +135,6 @@ if(CLIPLITE_BUILD_TESTS)
     enable_testing()
     add_executable(cliplite_tests
         tests/test_main.cpp
-        tests/test_ring_buffer.cpp
         tests/test_clip_layout.cpp
         tests/test_frame_pacer.cpp
         tests/test_h264_bitstream.cpp
@@ -198,7 +195,7 @@ if(CLIPLITE_BUILD_TESTS)
     add_executable(cliplite_replay_test
         tests/replay_selftest.cpp
     )
-    target_link_libraries(cliplite_replay_test PRIVATE cliplite_media)
+    target_link_libraries(cliplite_replay_test PRIVATE cliplite_media psapi)
     if(MSVC)
         target_compile_options(cliplite_replay_test PRIVATE /W4 /permissive- /EHsc)
     endif()

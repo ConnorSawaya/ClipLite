@@ -1,49 +1,58 @@
 ﻿#include "cliplite/ui/library_window.h"
 
-#include <commctrl.h>
 #include <dwmapi.h>
 #include <dxgi1_2.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <wrl/client.h>
+#include <wrl/event.h>
 
 #include <algorithm>
-#include <atomic>
-#include <cmath>
+#include <condition_variable>
+#include <cwctype>
 #include <filesystem>
 #include <map>
 #include <mutex>
-#include <string>
+#include <optional>
+#include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "WebView2.h"
 
-#include "cliplite/audio/wasapi_mic.h"
-
-#include "cliplite/library/clip_library.h"
-#include "cliplite/library/thumbnails.h"
+#include "cliplite/audio/audio_input.h"
 #include "cliplite/config.h"
 #include "cliplite/detection/window_info.h"
-#include "cliplite/util/win_utf8.h"
+#include "cliplite/hotkeys.h"
+#include "cliplite/library/clip_library.h"
+#include "cliplite/library/thumbnails.h"
 #include "cliplite/log.h"
-#include <wrl/client.h>
+#include "cliplite/util/win_utf8.h"
 
 namespace cliplite::ui {
 
 namespace {
 
-constexpr UINT IDM_PLAY_BASE = 0;
+using Microsoft::WRL::Callback;
+using Microsoft::WRL::ComPtr;
+using util::utf8_to_wide;
+using util::wide_to_utf8;
 
 const wchar_t* kWindowClass = L"ClipLiteLibraryWebWindow";
 const COLORREF kBg = RGB(20, 21, 24);
 const COLORREF kFrameBorder = RGB(70, 73, 81);
 const COLORREF kText = RGB(243, 244, 246);
-const wchar_t* kAppHost = L"https://app.cliplite.local";
-const wchar_t* kMediaHost = L"https://media.cliplite.local";
-const wchar_t* kThumbsHost = L"https://thumbs.cliplite.local";
+const wchar_t* kAppHost = L"app.cliplite.local";
+const wchar_t* kMediaHost = L"media.cliplite.local";
+const wchar_t* kThumbsHost = L"thumbs.cliplite.local";
+constexpr int kPictureWidth = 480;
 
-constexpr UINT IDD_RENAME = 300;
-constexpr UINT IDC_RENAME_EDIT = 301;
+constexpr UINT WM_LIBRARY_NEWS = WM_APP + 20;     // the scanner has results
+constexpr UINT WM_BROWSER_GONE = WM_APP + 21;     // a browser process died
+constexpr UINT_PTR kLevelTimer = 2;
+constexpr UINT_PTR kFileTimer = 3;
+constexpr int kFileTries = 30;  // 100 ms apart: a player lets go of a file late
 
 void style_window_frame(HWND hwnd) {
     const BOOL dark = TRUE;
@@ -57,24 +66,18 @@ void style_window_frame(HWND hwnd) {
 }
 
 std::wstring format_duration(int64_t ms) {
+    if (ms < 0) ms = 0;
+    const int64_t total_seconds = ms / 1000;
     wchar_t buf[32];
-    swprintf_s(buf, L"%02lld:%02lld", static_cast<long long>(ms / 60000),
-               static_cast<long long>((ms / 1000) % 60));
-    return buf;
-}
-
-std::string date_label_from_filename(const std::wstring& filename) {
-    const auto us = filename.find(L'_');
-    if (us == std::wstring::npos) return cliplite::util::wide_to_utf8(filename);
-    const std::wstring stamp = filename.substr(us + 1);
-    int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
-    if (swscanf_s(stamp.c_str(), L"%d-%d-%d_%d-%d-%d", &y, &mo, &d, &hh, &mm, &ss) != 6) {
-        return cliplite::util::wide_to_utf8(stamp);
+    if (total_seconds >= 3600) {
+        swprintf_s(buf, L"%02lld:%02lld:%02lld",
+                   static_cast<long long>(total_seconds / 3600),
+                   static_cast<long long>((total_seconds / 60) % 60),
+                   static_cast<long long>(total_seconds % 60));
+    } else {
+        swprintf_s(buf, L"%02lld:%02lld", static_cast<long long>(total_seconds / 60),
+                   static_cast<long long>(total_seconds % 60));
     }
-    static const char* months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%s %d %02d:%02d", months[(mo - 1) % 12], d, hh, mm);
     return buf;
 }
 
@@ -170,20 +173,6 @@ int extract_int(const std::wstring& json, const wchar_t* key, int fallback) {
     return static_cast<int>(wcstol(json.c_str() + pos + needle.size(), nullptr, 10));
 }
 
-// Raw numeric token as a string ("12", "1.5"); empty when absent.
-std::wstring extract_num(const std::wstring& json, const wchar_t* key) {
-    const std::wstring needle = std::wstring(L"\"") + key + L"\":";
-    const auto pos = json.find(needle);
-    if (pos == std::wstring::npos) return L"";
-    size_t i = pos + needle.size();
-    std::wstring val;
-    while (i < json.size() &&
-           (iswdigit(json[i]) || json[i] == L'.' || json[i] == L'-' || json[i] == L'+')) {
-        val += json[i++];
-    }
-    return val;
-}
-
 // Returns `fallback` when the key is absent; otherwise the parsed boolean.
 bool extract_bool(const std::wstring& json, const wchar_t* key, bool fallback) {
     const std::wstring needle = std::wstring(L"\"") + key + L"\":";
@@ -230,7 +219,7 @@ std::vector<std::pair<int, std::string>> enumerate_displays() {
                     snprintf(label, sizeof(label), "Display %d \xC2\xB7 %ldx%ld%s", idx + 1,
                              mi.rcMonitor.right - mi.rcMonitor.left,
                              mi.rcMonitor.bottom - mi.rcMonitor.top,
-                             idx == 0 ? " (primary)" : "");
+                             (mi.dwFlags & MONITORINFOF_PRIMARY) ? " (primary)" : "");
                     out.emplace_back(idx, label);
                 }
                 ++idx;
@@ -243,725 +232,159 @@ std::vector<std::pair<int, std::string>> enumerate_displays() {
     return out;
 }
 
-INT_PTR CALLBACK rename_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
-    if (msg == WM_INITDIALOG) {
-        style_window_frame(dlg);
-        SetWindowLongPtrW(dlg, DWLP_USER, lp);
-        auto* name = reinterpret_cast<std::wstring*>(lp);
-        SetDlgItemTextW(dlg, IDC_RENAME_EDIT, name->c_str());
-        SendDlgItemMessageW(dlg, IDC_RENAME_EDIT, EM_SETSEL, 0, -1);
-        SetFocus(GetDlgItem(dlg, IDC_RENAME_EDIT));
-        return FALSE;
-    }
-    if (msg == WM_COMMAND) {
-        if (LOWORD(wp) == IDOK) {
-            wchar_t buf[512]{};
-            GetDlgItemTextW(dlg, IDC_RENAME_EDIT, buf, 512);
-            auto* name = reinterpret_cast<std::wstring*>(GetWindowLongPtrW(dlg, DWLP_USER));
-            if (name) *name = buf;
-            EndDialog(dlg, IDOK);
-            return TRUE;
-        }
-        if (LOWORD(wp) == IDCANCEL) {
-            EndDialog(dlg, IDCANCEL);
-            return TRUE;
-        }
-    }
-    return FALSE;
+struct WebClip {
+    std::wstring id;  // file name
+    std::wstring path;
+    std::string game;
+    std::string date;
+    std::wstring dur;
+    uint64_t size = 0;
+    int64_t duration_ms = 0;
+    int64_t time_ms = 0;  // when it was recorded, since 1970
+    std::wstring thumb;  // picture file name, "" until it is made
+};
+
+std::wstring thumb_url(const std::wstring& file) {
+    if (file.empty()) return {};
+    return std::wstring(L"https://") + kThumbsHost + L"/" + file;
 }
 
-
-}  // namespace
-
-// ---------------------------------------------------------------------------
-// WebView2 completion/message handlers (COM boilerplate).
-// ---------------------------------------------------------------------------
-
-namespace {
-
-template <typename Derived, typename Interface>
-struct ComHandlerBase : Interface {
-    ULONG refs_ = 0;
-    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(Interface)) {
-            *ppv = static_cast<Interface*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-    STDMETHODIMP_(ULONG) AddRef() override { return ++refs_; }
-    STDMETHODIMP_(ULONG) Release() override {
-        const ULONG c = --refs_;
-        if (c == 0) delete static_cast<Derived*>(this);
-        return c;
-    }
-};
-
-struct EnvCreatedHandler
-    : ComHandlerBase<EnvCreatedHandler, ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler> {
-    LibraryWindow* api = nullptr;
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT error_code,
-                                     ICoreWebView2Environment* env) override;
-};
-
-struct ControllerCreatedHandler
-    : ComHandlerBase<ControllerCreatedHandler,
-                     ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> {
-    LibraryWindow* api = nullptr;
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT error_code,
-                                     ICoreWebView2Controller* controller) override;
-};
-
-struct ContentLoadingHandler
-    : ComHandlerBase<ContentLoadingHandler, ICoreWebView2ContentLoadingEventHandler> {
-    LibraryWindow* api = nullptr;
-    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
-                                     ICoreWebView2ContentLoadingEventArgs* args) override;
-};
-
-struct MessageReceivedHandler
-    : ComHandlerBase<MessageReceivedHandler, ICoreWebView2WebMessageReceivedEventHandler> {
-    LibraryWindow* api = nullptr;
-    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2* sender,
-                                     ICoreWebView2WebMessageReceivedEventArgs* args) override;
-};
-
-struct ScriptExecHandler
-    : ComHandlerBase<ScriptExecHandler, ICoreWebView2ExecuteScriptCompletedHandler> {
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT, LPCWSTR result_json) override {
-        if (result_json)
-            CL_INFO("Library", "exec: " + cliplite::util::wide_to_utf8(result_json));
-        else
-            CL_INFO("Library", "exec: <null>");
-        return S_OK;
-    }
-};
-
-}  // namespace
-
-class alignas(8) LibraryWindowImpl {
-public:
-    LibraryWindow* api = nullptr;
-    HWND hwnd = nullptr;
-    HINSTANCE hinst = nullptr;
-    std::wstring clip_dir;
+std::vector<WebClip> list_clips(const std::wstring& dir) {
+    static std::mutex warned_mutex;
+    static std::set<std::wstring> warned;
+    library::ClipLibrary library;
+    library.scan(dir);
     std::vector<WebClip> clips;
-
-    Microsoft::WRL::ComPtr<ICoreWebView2Environment> env;
-    Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller;
-    Microsoft::WRL::ComPtr<ICoreWebView2> web;
-    EventRegistrationToken msg_token{};
-    bool msg_hooked = false;
-    bool ui_ready = false;
-    bool have_clips = false;
-    bool recording = false;
-    std::wstring game;
-    std::wstring hotkey = L"F8";
-    std::function<void()> clip_request;
-    std::function<void()> settings_request;
-    cliplite::Settings* settings = nullptr;
-    std::string settings_path;
-    HWND settings_notify = nullptr;
-    UINT settings_notify_msg = 0;
-    std::string detected_exe;
-
-    bool env_pending = false;
-
-    // Mic level preview (popover).
-    std::unique_ptr<audio::MicPreview> mic_preview;
-    std::mutex lvl_mu;
-    std::map<std::wstring, int> latest_levels;
-
-    bool ensure_web_started();
-    void shutdown_web();
-    void scan();
-    void send_clips();
-    void send_sources();
-    void send_status();
-    void poll_mic_levels();
-    void on_web_message(ICoreWebView2WebMessageReceivedEventArgs* args);
-    void run_command(const std::wstring& cmd, const std::wstring& id,
-                     const std::wstring& json);
-    const WebClip* find(const std::wstring& id) const;
-};
-
-void push_json(LibraryWindowImpl* impl, const std::wstring& json);
-
-void LibraryWindowImpl::scan() {
-    clips.clear();
-    std::error_code ec;
-    std::vector<std::pair<std::wstring, int64_t>> found;
-    for (const auto& entry : std::filesystem::directory_iterator(clip_dir, ec)) {
-        if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
-        if (entry.path().extension() != L".mp4") continue;
-        found.emplace_back(entry.path().filename().wstring(),
-                           static_cast<int64_t>(entry.file_size(ec)));
-    }
-    std::sort(found.begin(), found.end(),
-              [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (auto& [name, size] : found) {
-        WebClip c;
-        c.id = name;
-        c.path = clip_dir + L"\\" + name;
-        const auto stem_us = name.find(L'_');
-        c.game = cliplite::util::wide_to_utf8(
-            stem_us == std::wstring::npos ? name : name.substr(0, stem_us));
-        c.date = date_label_from_filename(name);
-        const int64_t dur_ms = cliplite::library::ClipLibrary::probe_duration_ms(c.path);
-        // Unopenable files (0-byte/truncated leftovers from failed renders)
-        // would show as broken cards with dead thumbnails: skip them so the
-        // library only lists playable clips.
-        if (dur_ms <= 0) {
-            CL_WARN("Library", "skipping unplayable file: " +
-                                   cliplite::util::wide_to_utf8(name));
+    for (const auto& entry : library.clips()) {
+        const int64_t ms =
+            entry.file_size ? library::ClipLibrary::probe_duration_ms(entry.path) : 0;
+        // Leftovers of failed recordings would be broken cards: only list what plays.
+        if (ms <= 0) {
+            std::lock_guard<std::mutex> lock(warned_mutex);
+            if (warned.insert(entry.path).second)
+                CL_WARN("Library", "skipping unplayable file: " + wide_to_utf8(entry.filename));
             continue;
         }
-        c.dur = cliplite::util::wide_to_utf8(format_duration(dur_ms));
-        c.duration_ms = dur_ms;
-        c.size = static_cast<uint64_t>(size);
+        WebClip c;
+        c.id = entry.filename;
+        c.path = entry.path;
+        c.game = entry.game;
+        c.date = entry.date_label;
+        c.dur = format_duration(ms);
+        c.duration_ms = ms;
+        c.size = entry.file_size;
+        c.time_ms = entry.sort_timestamp_ms;
+        const std::wstring picture = library::cached_clip_picture(entry.path, kPictureWidth);
+        c.thumb = std::filesystem::path(picture).filename().wstring();
         clips.push_back(std::move(c));
     }
+    return clips;
 }
 
-void LibraryWindowImpl::send_clips() {
-    if (!web || !ui_ready) {
-        have_clips = true;  // flush once the page finishes loading
-        return;
-    }
-    CL_INFO("Library", "sending " + std::to_string(clips.size()) + " clips to UI");
-    std::wstring js = L"{\"type\":\"clips\",\"clips\":[";
-    bool first = true;
-    for (const auto& c : clips) {
-        if (!first) js += L",";
-        first = false;
-        js += L"{\"id\":" + json_str(c.id);
-        js += L",\"game\":" + json_str(cliplite::util::utf8_to_wide(c.game));
-        js += L",\"date\":" + json_str(cliplite::util::utf8_to_wide(c.date));
-        js += L",\"dur\":" + json_str(cliplite::util::utf8_to_wide(c.dur));
-        js += L",\"size\":" + std::to_wstring(c.size);
-        js += L",\"dur_ms\":" + std::to_wstring(c.duration_ms);
-        js += L",\"thumb\":\"\"";
-        js += L"}";
-    }
-    js += L"]}";
-    push_json(this, js);
+// Reads the clip folder and makes the pictures on a thread of its own, so that
+// the window never waits for a disk.
+class Scanner {
+public:
+    struct News {
+        std::optional<std::vector<WebClip>> clips;
+        std::vector<std::pair<std::wstring, std::wstring>> thumbs;  // clip id, picture file
+    };
 
-    // Thumbnails one message each: cached BMPs are served by the WebView2
-    // virtual host, so each message is just a short URL. Missing entries are
-    // generated once (which writes the cache) and served the same way.
-    for (const auto& c : clips) {
-        std::wstring file = cliplite::library::cached_thumbnail_file(c.path, 240, 135);
-        if (file.empty()) {
-            HBITMAP tb = cliplite::library::generate_thumbnail(c.path, 240, 135);
-            if (tb) DeleteObject(tb);
-            file = cliplite::library::cached_thumbnail_file(c.path, 240, 135);
+    Scanner(HWND window, std::wstring dir) : window_(window), dir_(std::move(dir)) {
+        thread_ = std::thread([this] { run(); });
+    }
+    ~Scanner() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
         }
-        if (file.empty()) {
-            CL_WARN("Library", "thumbnail failed: " + cliplite::util::wide_to_utf8(c.id));
-            continue;
+        wake_.notify_all();
+        thread_.join();
+    }
+    void scan() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            wanted_ = true;
         }
-        const auto slash = file.find_last_of(L"\\/");
-        const std::wstring name = (slash == std::wstring::npos) ? file : file.substr(slash + 1);
-        std::wstring tj = L"{\"type\":\"thumb\",\"id\":" + json_str(c.id);
-        tj += L",\"thumb\":" + json_str(std::wstring(kThumbsHost) + L"/" + name) + L"}";
-        push_json(this, tj);
+        wake_.notify_all();
     }
-    have_clips = false;
-}
-
-void LibraryWindowImpl::send_status() {
-    if (!web || !ui_ready) return;
-    std::wstring js = L"{\"type\":\"status\",\"recording\":";
-    js += recording ? L"true" : L"false";
-    js += L",\"game\":" + json_str(game);
-    js += L",\"hotkey\":" + json_str(hotkey);
-    if (settings) {
-        js += settings->audio.desktop_enabled ? L",\"desktop\":true" : L",\"desktop\":false";
-        js += settings->audio.mic_enabled ? L",\"mic\":true" : L",\"mic\":false";
-        js += L",\"display\":" +
-              std::to_wstring(std::max(0, settings->recording.display_index));
-    }
-    js += L"}";
-    push_json(this, js);
-
-    // One-shot DOM ground truth after the first status tick.
-    static bool probed = false;
-    if (!probed && web) {
-        probed = true;
-        web->ExecuteScript(
-            L"JSON.stringify({cards:document.querySelectorAll('.card').length,"
-            L"clipsLen:(typeof clips!=='undefined')?clips.length:-1,"
-            L"gridHtmlLen:document.getElementById('grid').innerHTML.length,"
-            L"emptyShown:document.getElementById('empty').classList.contains('show')})",
-            new ScriptExecHandler());
-    }
-}
-
-void LibraryWindowImpl::send_sources() {
-    if (!web || !ui_ready) return;
-    // One roundtrip for the whole Source menu: mode + displays + windows.
-    std::wstring js = L"{\"type\":\"sources\"";
-    js += L",\"mode\":" +
-          json_str(settings ? cliplite::util::utf8_to_wide(settings->recording.source_mode)
-                            : L"display");
-    js += L",\"window_exe\":";
-    js += json_str(settings ? cliplite::util::utf8_to_wide(
-                                  settings->recording.source_window_exe)
-                            : L"");
-    js += L",\"window_title\":";
-    js += json_str(settings ? cliplite::util::utf8_to_wide(
-                                  settings->recording.source_window_title)
-                            : L"");
-    js += L",\"display\":";
-    js += std::to_wstring(settings ? std::max(0, settings->recording.display_index) : 0);
-    js += L",\"displays\":[";
-    bool first = true;
-    for (auto& [i, label] : enumerate_displays()) {
-        if (!first) js += L",";
-        first = false;
-        js += L"{\"i\":" + std::to_wstring(i) +
-              L",\"label\":" + json_str(cliplite::util::utf8_to_wide(label)) + L"}";
-    }
-    js += L"],\"windows\":[";
-    first = true;
-    for (auto& w : cliplite::detection::enum_visible_windows()) {
-        if (!first) js += L",";
-        first = false;
-        js += L"{\"exe\":" + json_str(cliplite::util::utf8_to_wide(w.exe_name)) +
-              L",\"title\":" + json_str(w.title) + L"}";
-    }
-    js += L"]}";
-    push_json(this, js);
-}
-
-const WebClip* LibraryWindowImpl::find(const std::wstring& id) const {
-    for (const auto& c : clips)
-        if (c.id == id) return &c;
-    return nullptr;
-}
-
-bool LibraryWindowImpl::ensure_web_started() {
-    if (web || env_pending) return true;
-    const std::wstring udf = [] {
-        wchar_t buf[MAX_PATH]{};
-        GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-        return std::wstring(buf) + L"\\ClipLite\\WebView2";
-    }();
-    EnvCreatedHandler* h = new EnvCreatedHandler();
-    h->api = api;
-    env_pending = true;
-    const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(nullptr, udf.c_str(), nullptr, h);
-    CL_INFO("Library", "CreateCoreWebView2EnvironmentWithOptions hr=" +
-                           [&] {
-                               char buf[16];
-                               snprintf(buf, sizeof(buf), "0x%08lX", static_cast<unsigned long>(hr));
-                               return std::string(buf);
-                           }());
-    if (FAILED(hr)) {
-        env_pending = false;
-        CL_ERROR("Library", "CreateCoreWebView2EnvironmentWithOptions failed");
-        return false;
-    }
-    return true;
-}
-
-// Releases the whole WebView2 stack so a hidden window costs ~nothing.
-// State flags make the next show() rebuild + re-handshake cleanly.
-void LibraryWindowImpl::shutdown_web() {
-    if (msg_hooked && web) web->remove_WebMessageReceived(msg_token);
-    msg_hooked = false;
-    ui_ready = false;
-    have_clips = true;
-    web.Reset();
-    controller.Reset();
-    env.Reset();
-}
-
-void LibraryWindowImpl::poll_mic_levels() {
-    if (!web || !ui_ready) return;
-    std::map<std::wstring, int> levels;
-    {
-        std::lock_guard<std::mutex> lk(lvl_mu);
-        levels.swap(latest_levels);
-    }
-    if (levels.empty()) return;
-    std::wstring js = L"{\"type\":\"miclevels\",\"levels\":[";
-    bool first = true;
-    for (const auto& [id, pct] : levels) {
-        if (!first) js += L",";
-        first = false;
-        js += L"{\"i\":" + json_str(id) + L",\"p\":" + std::to_wstring(pct) + L"}";
-    }
-    js += L"]}";
-    push_json(this, js);
-}
-
-// Native -> page delivery. ExecuteScript is proven reliable here; the JSON
-// literal itself is a valid JS expression, so no quoting games are needed.
-void push_json(LibraryWindowImpl* impl, const std::wstring& json) {
-    if (!impl || !impl->web) return;
-    impl->web->ExecuteScript((std::wstring(L"window.__onNative&&__onNative(") + json + L")")
-                                 .c_str(),
-                             nullptr);
-}
-
-void LibraryWindowImpl::on_web_message(ICoreWebView2WebMessageReceivedEventArgs* args) {
-    LPWSTR raw = nullptr;
-    if (FAILED(args->TryGetWebMessageAsString(&raw)) || !raw) return;
-    const std::wstring json(raw);
-    CoTaskMemFree(raw);
-
-    std::wstring cmd, id;
-    if (!extract_field(json, L"cmd", cmd)) return;
-    extract_field(json, L"id", id);
-
-    if (cmd == L"jserror") {
-        std::wstring msg;
-        extract_field(json, L"msg", msg);
-        CL_ERROR("Library", "UI JS error: " + cliplite::util::wide_to_utf8(msg));
-        return;
-    }
-    if (cmd == L"ready") {
-        // Page scripts are live and listening; safe to push everything now.
-        ui_ready = true;
-        if (have_clips) {
-            scan();  // rescan so clips saved before load aren't stale
-        }
-        send_clips();
-        send_status();
-        return;
-    }
-    if (cmd == L"list_displays") {
-        std::wstring js = L"{\"type\":\"displays\",\"active\":" +
-                          std::to_wstring(settings
-                                              ? std::max(0, settings->recording.display_index)
-                                              : 0);
-        js += L",\"list\":[";
-        auto list = enumerate_displays();
-        bool first = true;
-        for (auto& [i, label] : list) {
-            if (!first) js += L",";
-            first = false;
-            js += L"{\"i\":" + std::to_wstring(i) +
-                  L",\"label\":" + json_str(cliplite::util::utf8_to_wide(label)) + L"}";
-        }
-        js += L"]}";
-        push_json(this, js);
-        return;
-    }
-    if (cmd == L"set_display") {
-        const int i = extract_int(json, L"i", 0);
-        if (settings && i >= 0) {
-            settings->recording.display_index = i;
-            settings->save(settings_path);
-            if (settings_notify)
-                PostMessageW(settings_notify, settings_notify_msg, 0, 0);
-            push_json(this, L"{\"type\":\"toast\",\"text\":\"Display set (applies on next capture start)\"}");
-        }
-        return;
-    }
-    if (cmd == L"list_sources") {
-        send_sources();
-        return;
-    }
-    if (cmd == L"set_source") {
-        if (!settings) return;
-        std::wstring mode;
-        extract_field(json, L"mode", mode);
-        if (mode != L"window") mode = L"display";
-        settings->recording.source_mode = cliplite::util::wide_to_utf8(mode);
-        if (mode == L"window") {
-            std::wstring exe, title;
-            extract_field(json, L"exe", exe);
-            extract_field(json, L"title", title);
-            settings->recording.source_window_exe = cliplite::util::wide_to_utf8(exe);
-            settings->recording.source_window_title = cliplite::util::wide_to_utf8(title);
-        }
-        const int i = extract_int(json, L"display", -1);
-        if (i >= 0) settings->recording.display_index = i;
-        settings->save(settings_path);
-        if (settings_notify)
-            PostMessageW(settings_notify, settings_notify_msg, 0, 0);
-        if (mode == L"window")
-            push_json(this,
-                      L"{\"type\":\"toast\",\"text\":\"Window selected \u2014 isolated "
-                      L"capture lands in the next update; recording the display for now\"}");
-        else
-            push_json(this, L"{\"type\":\"toast\",\"text\":\"Source set to entire display\"}");
-        // Refresh the menu state so the label follows the choice.
-        send_sources();
-        return;
-    }
-    if (cmd == L"set_audio") {
-        if (!settings) return;
-        settings->audio.desktop_enabled = extract_bool(json, L"desktop", true);
-        settings->audio.mic_enabled = extract_bool(json, L"mic", false);
-        settings->save(settings_path);
-        if (settings_notify)
-            PostMessageW(settings_notify, settings_notify_msg, 0, 0);
-        return;
-    }
-    if (cmd == L"list_mics") {
-        auto devs = audio::enumerate_mics();
-        std::wstring active;
-        if (settings) {
-            active = cliplite::util::utf8_to_wide(settings->audio.mic_device);
-            if (active.empty()) active = audio::default_mic_id();
-        }
-        std::wstring js = L"{\"type\":\"mics\",\"active\":" + json_str(active) + L",\"list\":[";
-        bool first = true;
-        for (auto& d : devs) {
-            if (!first) js += L",";
-            first = false;
-            js += L"{\"id\":" + json_str(d.id) +
-                  L",\"name\":" + json_str(cliplite::util::utf8_to_wide(d.name)) + L"}";
-        }
-        js += L"]}";
-        push_json(this, js);
-        return;
-    }
-    if (cmd == L"set_mic") {
-        std::wstring id;
-        extract_field(json, L"id", id);
-        if (settings) {
-            settings->audio.mic_device = cliplite::util::wide_to_utf8(id);
-            settings->save(settings_path);
-            if (settings->audio.mic_enabled && settings_notify)
-                PostMessageW(settings_notify, settings_notify_msg, 0, 0);
-        }
-        return;
-    }
-    if (cmd == L"mic_preview_on") {
-        std::vector<std::wstring> ids;
-        for (auto& d : audio::enumerate_mics()) ids.push_back(d.id);
-        lvl_mu.lock();
-        latest_levels.clear();
-        lvl_mu.unlock();
-        mic_preview = audio::MicPreview::start(ids, [this](const std::wstring& id, int pct) {
-            std::lock_guard<std::mutex> lk(lvl_mu);
-            latest_levels[id] = pct;
-        });
-        return;
-    }
-    if (cmd == L"mic_preview_off") {
-        mic_preview.reset();
-        return;
+    News take() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return std::exchange(news_, {});
     }
 
-    run_command(cmd, id, json);
-}
-
-// Removes capture metadata, legacy edit projects, and audio stems beside a clip.
-void delete_clip_sidecars(const std::wstring& clip_path);
-
-void LibraryWindowImpl::run_command(const std::wstring& cmd, const std::wstring& id,
-                                     const std::wstring& json) {
-    const WebClip* clip = id.empty() ? nullptr : find(id);
-
-    if (cmd == L"refresh") {
-        scan();
-        send_clips();
-        return;
+private:
+    bool interrupted() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return stop_ || wanted_;
     }
-    if (cmd == L"clip_now") {
-        if (clip_request) clip_request();
-        return;
-    }
-    if (cmd == L"settings") {
-        if (settings_request) settings_request();
-        return;
-    }
-    if (cmd == L"get_settings") {
-        if (!settings) return;
-        cliplite::Settings* s = settings;
-        std::wstring js = L"{\"type\":\"settings\"";
-        js += L",\"replay\":" + std::to_wstring(s->recording.replay_duration_sec);
-        js += L",\"fps\":" + std::to_wstring(s->recording.fps);
-        js += L",\"bitrate\":" + std::to_wstring(s->recording.bitrate_mbps);
-        js += L",\"quality\":" + json_str(cliplite::util::utf8_to_wide(s->general.quality_preset));
-        js += s->audio.desktop_enabled ? L",\"desktop\":true" : L",\"desktop\":false";
-        js += s->audio.mic_enabled ? L",\"mic\":true" : L",\"mic\":false";
-        js += L",\"hotkey\":" + json_str(cliplite::util::utf8_to_wide(s->hotkeys.save_clip));
-        js += s->general.start_with_windows ? L",\"startup\":true" : L",\"startup\":false";
-        js += s->general.notifications ? L",\"notifications\":true" : L",\"notifications\":false";
-        js += s->general.capture_desktop_idle ? L",\"idlecap\":true" : L",\"idlecap\":false";
-        js += s->general.auto_capture ? L",\"gamesmaster\":true" : L",\"gamesmaster\":false";
-        // Known games + the currently-detected one (so it can be configured
-        // before its first save).
-        js += L",\"games\":[";
-        bool first_game = true;
-        auto push_game = [&](const std::string& exe, bool capture) {
-            if (!first_game) js += L",";
-            first_game = false;
-            js += L"{\"n\":" + json_str(cliplite::util::utf8_to_wide(exe)) +
-                  L",\"c\":" + (capture ? L"true" : L"false") + L"}";
-        };
-        for (const auto& [exe, gs] : s->games) push_game(exe, gs.auto_capture);
-        if (!detected_exe.empty() && s->games.find(detected_exe) == s->games.end())
-            push_game(detected_exe, true);
-        js += L"]}";
-        push_json(this, js);
-        return;
-    }
-    if (cmd == L"save_settings") {
-        if (!settings) return;
-        cliplite::Settings* s = settings;
-        int replay = extract_int(json, L"replay", 60);
-        int fps = extract_int(json, L"fps", 60);
-        int bitrate = extract_int(json, L"bitrate", 15);
-        if (replay < 5) replay = 5;
-        if (replay > 7200) replay = 7200;  // long-recording window (disk-backed)
-        if (fps < 1) fps = 1;
-        if (fps > 240) fps = 240;
-        if (bitrate < 1) bitrate = 1;
-        if (bitrate > 200) bitrate = 200;
-        s->recording.replay_duration_sec = replay;
-        s->recording.fps = fps;
-        s->recording.bitrate_mbps = bitrate;
-
-        std::wstring quality, hotkey;
-        if (extract_field(json, L"quality", quality)) {
-            const std::string q = cliplite::util::wide_to_utf8(quality);
-            if (q == "low" || q == "balanced" || q == "high" || q == "custom")
-                s->general.quality_preset = q;
-        }
-        s->audio.desktop_enabled = extract_bool(json, L"desktop", true);
-        s->audio.mic_enabled = extract_bool(json, L"mic", false);
-        if (extract_field(json, L"hotkey", hotkey)) {
-            // Empty means unbound (the page sends "" for "(none)").
-            s->hotkeys.save_clip = cliplite::util::wide_to_utf8(hotkey);
-        }
-        s->general.start_with_windows = extract_bool(json, L"startup", false);
-        s->general.notifications = extract_bool(json, L"notifications", true);
-        s->general.capture_desktop_idle = extract_bool(json, L"idlecap", false);
-        s->general.auto_capture = extract_bool(json, L"gamesmaster", true);
-
-        // Per-game allowlist: "exe=1,exe2=0". Flips auto_capture only, so other
-        // per-game settings on existing entries are preserved.
-        std::wstring games;
-        if (extract_field(json, L"games", games)) {
-            size_t p = 0;
-            while (p < games.size()) {
-                const size_t comma = games.find(L',', p);
-                const std::wstring one =
-                    comma == std::wstring::npos ? games.substr(p) : games.substr(p, comma - p);
-                p = comma == std::wstring::npos ? games.size() : comma + 1;
-                const size_t eq = one.rfind(L'=');
-                if (eq == std::wstring::npos || eq == 0) continue;
-                const std::string exe = cliplite::util::wide_to_utf8(one.substr(0, eq));
-                if (exe.empty()) continue;
-                const bool capture = one.compare(eq + 1, 1, L"1") == 0;
-                auto it = s->games.find(exe);
-                if (it == s->games.end()) {
-                    cliplite::GameSettings gs;
-                    gs.auto_capture = capture;
-                    s->games[exe] = gs;
-                } else {
-                    it->second.auto_capture = capture;
+    void run() {
+        CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                wake_.wait(lock, [this] { return stop_ || wanted_; });
+                if (stop_) break;
+                wanted_ = false;
+            }
+            std::vector<WebClip> clips = list_clips(dir_);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                news_ = {};
+                news_.clips = clips;
+            }
+            PostMessageW(window_, WM_LIBRARY_NEWS, 0, 0);
+            std::set<std::wstring> used;
+            bool complete = true;
+            for (const auto& clip : clips) {
+                if (interrupted()) {
+                    complete = false;
+                    break;
                 }
-            }
-        }
-
-        if (s->save(settings_path)) {
-            CL_INFO("Settings", "saved from UI to " + settings_path);
-        } else {
-            CL_ERROR("Settings", "UI save failed");
-        }
-        if (settings_notify)
-            PostMessageW(settings_notify, settings_notify_msg, 0, 0);
-        return;
-    }
-    if (cmd == L"play" && clip && web) {
-        std::wstring js = L"{\"type\":\"play_url\",\"id\":" + json_str(id);
-        js += L",\"url\":" + json_str(std::wstring(kMediaHost) + L"/" + url_escape_segment(id));
-        js += L"}";
-        push_json(this, js);
-        return;
-    }
-    if (!clip) return;
-    const std::filesystem::path p(clip->path);
-
-    if (cmd == L"delete") {
-        if (web) push_json(this, L"{\"type\":\"close_player\"}");
-        Sleep(150);  // let the <video> release its file handle
-        std::wstring from = clip->path;
-        from.push_back(L'\0');
-        from.push_back(L'\0');
-        SHFILEOPSTRUCTW op{};
-        op.hwnd = hwnd;
-        op.wFunc = FO_DELETE;
-        op.pFrom = from.c_str();
-        op.fFlags = FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION;
-        SHFileOperationW(&op);
-        delete_clip_sidecars(clip->path);
-        scan();
-        send_clips();
-        return;
-    }
-    if (cmd == L"rename") {
-        std::wstring newname = p.stem().wstring();
-        if (DialogBoxParamW(hinst, MAKEINTRESOURCEW(IDD_RENAME), hwnd, rename_proc,
-                            reinterpret_cast<LPARAM>(&newname)) == IDOK &&
-            !newname.empty() && newname != p.stem().wstring()) {
-            static const wchar_t* kBad = L"<>:\"/\\|?*";
-            if (newname.find_first_of(kBad) != std::wstring::npos) {
-                MessageBoxW(hwnd, L"That name contains characters not allowed in file names.",
-                            L"Rename", MB_OK | MB_ICONWARNING);
-                return;
-            }
-            if (web) push_json(this, L"{\"type\":\"close_player\"}");
-            const std::wstring newpath = p.parent_path().wstring() + L"\\" + newname + L".mp4";
-            if (MoveFileW(clip->path.c_str(), newpath.c_str())) {
-                // Sidecars follow the rename (stems dir moves as a whole).
-                std::error_code ec;
-                std::filesystem::rename(clip->path + L".apps.json", newpath + L".apps.json",
-                                        ec);
-                std::filesystem::rename(clip->path + L".edit.json", newpath + L".edit.json",
-                                        ec);
-                if (clip->path.size() >= 4 && newpath.size() >= 4) {
-                    std::filesystem::rename(
-                        clip->path.substr(0, clip->path.size() - 4) + L".stems",
-                        newpath.substr(0, newpath.size() - 4) + L".stems", ec);
+                std::wstring file = clip.thumb;
+                if (file.empty()) {
+                    file = std::filesystem::path(library::clip_picture(clip.path, kPictureWidth))
+                               .filename()
+                               .wstring();
+                    if (file.empty()) {
+                        CL_WARN("Library", "no picture for " + wide_to_utf8(clip.id));
+                        continue;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        news_.thumbs.emplace_back(clip.id, file);
+                    }
+                    PostMessageW(window_, WM_LIBRARY_NEWS, 0, 0);
                 }
-                scan();
-                send_clips();
-            } else {
-                MessageBoxW(hwnd, L"Could not rename the clip.", L"Rename", MB_OK | MB_ICONERROR);
+                used.insert(file);
             }
+            if (complete && !clips.empty()) tidy(used);
         }
-        return;
+        CoUninitialize();
     }
-    if (cmd == L"open") {
-        const std::wstring sel = L"/select,\"" + clip->path + L"\"";
-        ShellExecuteW(hwnd, L"open", L"explorer.exe", sel.c_str(), nullptr, SW_SHOWNORMAL);
-        if (web) push_json(this, L"{\"type\":\"toast\",\"text\":\"Opened in Explorer\"}");
-        return;
-    }
-    if (cmd == L"copy") {
-        if (OpenClipboard(hwnd)) {
-            EmptyClipboard();
-            const size_t len = (clip->path.size() + 2) * sizeof(wchar_t);
-            if (HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sizeof(DROPFILES) + len)) {
-                auto* df = static_cast<DROPFILES*>(GlobalLock(hg));
-                df->pFiles = sizeof(DROPFILES);
-                df->fWide = TRUE;
-                auto* dst = reinterpret_cast<wchar_t*>(reinterpret_cast<BYTE*>(df) +
-                                                        sizeof(DROPFILES));
-                memcpy(dst, clip->path.c_str(), clip->path.size() * sizeof(wchar_t));
-                dst[clip->path.size()] = 0;
-                dst[clip->path.size() + 1] = 0;
-                GlobalUnlock(hg);
-                SetClipboardData(CF_HDROP, hg);
-            }
-            CloseClipboard();
-            if (web) push_json(this, L"{\"type\":\"toast\",\"text\":\"Clip copied\"}");
+    // Throws away the pictures of clips that are gone.
+    static void tidy(const std::set<std::wstring>& used) {
+        std::error_code ec;
+        std::filesystem::directory_iterator it(library::thumbnail_cache_dir(), ec);
+        std::vector<std::filesystem::path> old;
+        for (; !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            const std::wstring ext = it->path().extension().wstring();
+            if ((ext == L".jpg" || ext == L".bmp") && !used.count(it->path().filename().wstring()))
+                old.push_back(it->path());
         }
-        return;
+        for (const auto& file : old) std::filesystem::remove(file, ec);
     }
-}
+
+    const HWND window_;
+    const std::wstring dir_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    bool stop_ = false;
+    bool wanted_ = false;
+    News news_;
+    std::thread thread_;
+};
 
 // Removes capture metadata, legacy edit projects, and audio stems beside a clip.
 void delete_clip_sidecars(const std::wstring& clip_path) {
@@ -975,277 +398,679 @@ void delete_clip_sidecars(const std::wstring& clip_path) {
     }
 }
 
-HRESULT EnvCreatedHandler::Invoke(HRESULT error_code, ICoreWebView2Environment* environment) {
-    auto* impl =
-        api ? static_cast<LibraryWindowImpl*>(api->impl_slot()) : nullptr;
-    if (impl) impl->env_pending = false;
-    CL_INFO("Library", "env callback fired");
-    if (!impl || FAILED(error_code) || !environment) {
-        CL_ERROR("Library", "WebView2 environment failed");
-        return S_OK;
-    }
-    impl->env = environment;
-
-    ControllerCreatedHandler* h = new ControllerCreatedHandler();
-    h->api = api;
-    impl->env->CreateCoreWebView2Controller(impl->hwnd, h);
-    return S_OK;
+// What stops `name` from being a file name; empty when it is fine.
+std::wstring name_problem(const std::wstring& name) {
+    if (name.empty()) return L"Type a name first.";
+    if (name.size() > 150) return L"That name is too long.";
+    if (name.find_first_of(L"<>:\"/\\|?*") != std::wstring::npos)
+        return L"A name can't contain < > : \" / \\ | ? *";
+    static const std::set<std::wstring> reserved = {
+        L"CON",  L"PRN",  L"AUX",  L"NUL",  L"COM1", L"COM2", L"COM3", L"COM4",
+        L"COM5", L"COM6", L"COM7", L"COM8", L"COM9", L"LPT1", L"LPT2", L"LPT3",
+        L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9"};
+    std::wstring base = name.substr(0, name.find(L'.'));
+    for (auto& c : base) c = static_cast<wchar_t>(towupper(c));
+    if (reserved.count(base)) return L"Windows keeps that name for itself.";
+    return {};
 }
 
-HRESULT ControllerCreatedHandler::Invoke(HRESULT error_code,
-                                         ICoreWebView2Controller* created) {
-    auto* impl =
-        api ? static_cast<LibraryWindowImpl*>(api->impl_slot()) : nullptr;
-    if (!impl || FAILED(error_code) || !created) {
-        CL_ERROR("Library", "WebView2 controller failed");
-        return S_OK;
+std::wstring trimmed(std::wstring s) {
+    while (!s.empty() && (iswspace(s.back()) || s.back() == L'.')) s.pop_back();
+    size_t i = 0;
+    while (i < s.size() && iswspace(s[i])) ++i;
+    return s.substr(i);
+}
+
+const wchar_t* json_bool(bool b) {
+    return b ? L"true" : L"false";
+}
+
+}  // namespace
+
+struct LibraryWindow::Impl : std::enable_shared_from_this<LibraryWindow::Impl> {
+    HWND hwnd = nullptr;
+    std::wstring clip_dir;
+    std::wstring data_dir;
+    std::function<void()> clip_request;
+    std::function<void()> closed;
+    Settings* settings = nullptr;
+    std::string settings_path;
+    HWND notify_hwnd = nullptr;
+    UINT notify_msg = 0;
+    std::string detected_exe;
+    StatusView status;
+
+    std::vector<WebClip> clips;
+    std::unique_ptr<Scanner> scanner;
+
+    // The browser. Creating it takes a while and is answered by callbacks, so
+    // every attempt has a number: an answer to an older one is thrown away.
+    ComPtr<ICoreWebView2Controller> controller;
+    ComPtr<ICoreWebView2> web;
+    unsigned attempt = 0;
+    bool starting = false;
+    bool page_ready = false;
+    bool asleep = false;
+    bool settings_wanted = false;
+    ULONGLONG last_crash = 0;
+
+    std::unique_ptr<audio::MicPreview> mic_preview;
+    std::mutex level_mutex;
+    std::map<std::wstring, int> levels;
+
+    // A rename or delete that waits for the player to let go of the file.
+    struct FileJob {
+        std::wstring path;
+        std::wstring new_path;  // empty: delete
+        int tries = 0;
+    };
+    std::vector<FileJob> jobs;
+
+    bool start_browser();
+    void browser_failed(HRESULT hr);
+    void on_controller(ICoreWebView2Controller* created);
+    void stop_browser();
+    void sleep_browser(bool sleep);
+
+    void send(const std::wstring& json) {
+        if (web && page_ready && !asleep) web->PostWebMessageAsJson(json.c_str());
     }
-    impl->controller = created;
-    impl->controller->get_CoreWebView2(&impl->web);
+    void send_toast(const std::wstring& text) {
+        send(L"{\"type\":\"toast\",\"text\":" + json_str(text) + L"}");
+    }
+    void send_clips();
+    void send_status();
+    void send_sources();
+    void send_settings();
+    void send_mics();
+    void send_levels();
+    void on_news();
+    void on_message(const std::wstring& json);
+    void save_settings(const std::wstring& json);
+    void changed(WPARAM what = 0) const {
+        if (notify_hwnd) PostMessageW(notify_hwnd, notify_msg, what, 0);
+    }
+    void store_settings();
+    void run_jobs();
+    void copy_to_clipboard(const WebClip& clip);
+    const WebClip* find(const std::wstring& id) const {
+        for (const auto& c : clips)
+            if (c.id == id) return &c;
+        return nullptr;
+    }
+    LRESULT on_window_message(UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+};
 
-    Microsoft::WRL::ComPtr<ICoreWebView2Controller2> controller2;
-    if (SUCCEEDED(impl->controller.As(&controller2)) && controller2) {
-        COREWEBVIEW2_COLOR background{};
-        background.A = 255;
-        background.R = static_cast<BYTE>(kBg & 0xffu);
-        background.G = static_cast<BYTE>((kBg >> 8) & 0xffu);
-        background.B = static_cast<BYTE>((kBg >> 16) & 0xffu);
-        controller2->put_DefaultBackgroundColor(background);
+// ---------------------------------------------------------------------------
+// The browser's life
+// ---------------------------------------------------------------------------
+
+bool LibraryWindow::Impl::start_browser() {
+    if (web || starting) return true;
+    starting = true;
+    const unsigned mine = ++attempt;
+    std::weak_ptr<Impl> weak = weak_from_this();
+    auto with_controller = Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+        [weak, mine](HRESULT hr, ICoreWebView2Controller* created) -> HRESULT {
+            const auto self = weak.lock();
+            if (!self || self->attempt != mine) {
+                if (created) created->Close();  // the window was closed meanwhile
+                return S_OK;
+            }
+            if (FAILED(hr) || !created) self->browser_failed(hr);
+            else self->on_controller(created);
+            return S_OK;
+        });
+    const HRESULT hr = CreateCoreWebView2EnvironmentWithOptions(
+        nullptr, (data_dir + L"\\WebView2").c_str(), nullptr,
+        Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+            [weak, mine, with_controller](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
+                const auto self = weak.lock();
+                if (!self || self->attempt != mine) return S_OK;
+                if (FAILED(result) || !env) self->browser_failed(result);
+                else env->CreateCoreWebView2Controller(self->hwnd, with_controller.Get());
+                return S_OK;
+            })
+            .Get());
+    if (FAILED(hr)) browser_failed(hr);
+    return SUCCEEDED(hr);
+}
+
+void LibraryWindow::Impl::browser_failed(HRESULT hr) {
+    char code[16];
+    snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(hr));
+    CL_ERROR("Library", std::string("WebView2 did not start: ") + code);
+    stop_browser();
+    ShowWindow(hwnd, SW_HIDE);
+    MessageBoxW(nullptr,
+                L"The library window needs the Microsoft Edge WebView2 Runtime, and it did not "
+                L"start.\n\nRecording and the clip hotkey keep working. Your clips are in the "
+                L"Videos\\ClipLite folder.",
+                L"ClipLite", MB_OK | MB_ICONWARNING);
+}
+
+void LibraryWindow::Impl::on_controller(ICoreWebView2Controller* created) {
+    starting = false;
+    controller = created;
+    controller->get_CoreWebView2(&web);
+
+    ComPtr<ICoreWebView2Controller2> controller2;
+    if (SUCCEEDED(controller.As(&controller2))) {
+        controller2->put_DefaultBackgroundColor(
+            {255, 20, 21, 24});
+    }
+    RECT rc{};
+    GetClientRect(hwnd, &rc);
+    controller->put_Bounds(rc);
+
+    ComPtr<ICoreWebView2Settings> options;
+    if (SUCCEEDED(web->get_Settings(&options))) {
+        options->put_AreDefaultContextMenusEnabled(FALSE);
+        options->put_IsZoomControlEnabled(FALSE);
+        // The test copy is driven through them.
+        options->put_AreDevToolsEnabled(wcsstr(GetCommandLineW(), L"--test-instance") != nullptr);
+        options->put_IsStatusBarEnabled(FALSE);
+        options->put_AreHostObjectsAllowed(FALSE);
+        ComPtr<ICoreWebView2Settings3> options3;
+        if (SUCCEEDED(options.As(&options3))) options3->put_AreBrowserAcceleratorKeysEnabled(FALSE);
+        ComPtr<ICoreWebView2Settings4> options4;
+        if (SUCCEEDED(options.As(&options4))) {
+            options4->put_IsGeneralAutofillEnabled(FALSE);
+            options4->put_IsPasswordAutosaveEnabled(FALSE);
+        }
+        // Only our own files are ever shown: no lookups at Microsoft.
+        ComPtr<ICoreWebView2Settings8> options8;
+        if (SUCCEEDED(options.As(&options8))) options8->put_IsReputationCheckingRequired(FALSE);
     }
 
-    RECT rc;
-    GetClientRect(impl->hwnd, &rc);
-    impl->controller->put_Bounds(rc);
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const std::wstring page_dir = (std::filesystem::path(exe).parent_path() / L"web").wstring();
+    ComPtr<ICoreWebView2_3> web3;
+    if (FAILED(web.As(&web3))) return browser_failed(E_NOINTERFACE);
+    std::error_code ec;
+    std::filesystem::create_directories(clip_dir, ec);
+    const auto allow = COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW;
+    web3->SetVirtualHostNameToFolderMapping(kAppHost, page_dir.c_str(), allow);
+    web3->SetVirtualHostNameToFolderMapping(kMediaHost, clip_dir.c_str(), allow);
+    web3->SetVirtualHostNameToFolderMapping(kThumbsHost, library::thumbnail_cache_dir().c_str(),
+                                            allow);
 
-    ICoreWebView2Settings* settings = nullptr;
-    if (SUCCEEDED(impl->web->get_Settings(&settings)) && settings) {
-        settings->put_AreDefaultContextMenusEnabled(FALSE);
-        settings->put_IsZoomControlEnabled(FALSE);
-        settings->put_AreDevToolsEnabled(FALSE);
-        settings->put_IsStatusBarEnabled(FALSE);
-        settings->Release();
-    }
-
-    wchar_t exe_path[MAX_PATH]{};
-    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-    std::filesystem::path web_dir = std::filesystem::path(exe_path).parent_path() / L"web";
-
-    Microsoft::WRL::ComPtr<ICoreWebView2_3> web3;
-    if (SUCCEEDED(impl->web.As(&web3)) && web3) {
-        web3->SetVirtualHostNameToFolderMapping(
-            L"app.cliplite.local", web_dir.wstring().c_str(),
-            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-        web3->SetVirtualHostNameToFolderMapping(L"media.cliplite.local", impl->clip_dir.c_str(),
-                                                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-        web3->SetVirtualHostNameToFolderMapping(
-            L"thumbs.cliplite.local", cliplite::library::thumbnail_cache_dir().c_str(),
-            COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW);
-    } else {
-        CL_ERROR("Library", "ICoreWebView2_3 unavailable (runtime too old)");
-    }
-
-    MessageReceivedHandler* mh = new MessageReceivedHandler();
-    mh->api = api;
-    impl->web->add_WebMessageReceived(mh, &impl->msg_token);
-    impl->msg_hooked = true;
-
-    // Surface page JS errors in cliplite.log instead of failing silently.
-    impl->web->AddScriptToExecuteOnDocumentCreated(
+    std::weak_ptr<Impl> weak = weak_from_this();
+    EventRegistrationToken token{};
+    web->add_WebMessageReceived(
+        Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+            [weak](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                LPWSTR raw = nullptr;
+                if (FAILED(args->TryGetWebMessageAsString(&raw)) || !raw) return S_OK;
+                const std::wstring json(raw);
+                CoTaskMemFree(raw);
+                if (const auto self = weak.lock()) self->on_message(json);
+                return S_OK;
+            })
+            .Get(),
+        &token);
+    web->add_ProcessFailed(
+        Callback<ICoreWebView2ProcessFailedEventHandler>(
+            [weak](ICoreWebView2*, ICoreWebView2ProcessFailedEventArgs* args) -> HRESULT {
+                COREWEBVIEW2_PROCESS_FAILED_KIND kind{};
+                args->get_ProcessFailedKind(&kind);
+                const auto self = weak.lock();
+                // Helper processes (graphics, audio) are restarted by the browser.
+                if (self && (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ||
+                             kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED)) {
+                    PostMessageW(self->hwnd, WM_BROWSER_GONE, 0, 0);
+                }
+                return S_OK;
+            })
+            .Get(),
+        &token);
+    // Page errors belong in the log, not in the void.
+    web->AddScriptToExecuteOnDocumentCreated(
         L"window.addEventListener('error',function(e){try{window.chrome.webview.postMessage("
         L"JSON.stringify({cmd:'jserror',msg:String(e.message)+' @'+String(e.filename)+':'+"
         L"e.lineno}))}catch(_){}});",
         nullptr);
-
-    impl->ui_ready = false;
-    impl->web->Navigate((std::wstring(kAppHost) + L"/index.html").c_str());
-    CL_INFO("Library", "webview navigated");
-    return S_OK;
+    web->Navigate((std::wstring(L"https://") + kAppHost + L"/index.html").c_str());
+    if (IsIconic(hwnd)) sleep_browser(true);
 }
 
-HRESULT ContentLoadingHandler::Invoke(ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs*) {
-    // Intentionally inert: ContentLoading fires BEFORE app.js registers its
-    // message listener, so anything posted here would be silently dropped.
-    // The page announces real readiness via the 'ready' command.
-    return S_OK;
+// Ends all browser processes, so that a closed window costs nothing.
+void LibraryWindow::Impl::stop_browser() {
+    ++attempt;
+    starting = page_ready = asleep = false;
+    KillTimer(hwnd, kLevelTimer);
+    mic_preview.reset();
+    changed(2);
+    scanner.reset();
+    web.Reset();
+    if (controller) controller->Close();
+    controller.Reset();
 }
 
-HRESULT MessageReceivedHandler::Invoke(ICoreWebView2* sender,
-                                       ICoreWebView2WebMessageReceivedEventArgs* args) {
-    auto* impl =
-        api ? static_cast<LibraryWindowImpl*>(api->impl_slot()) : nullptr;
-    if (!impl) return S_OK;
-    impl->on_web_message(args);
-    return S_OK;
-}
-
-// ---------------------------------------------------------------------------
-// Public API (thin wrapper over Impl stored in legacy void* slots).
-// ---------------------------------------------------------------------------
-
-LibraryWindow::~LibraryWindow() {
-    auto* impl = static_cast<LibraryWindowImpl*>(env_);
-    if (impl) {
-        impl->mic_preview.reset();
-        if (impl->msg_hooked && impl->web)
-            impl->web->remove_WebMessageReceived(impl->msg_token);
-        impl->web.Reset();
-        impl->controller.Reset();
-        impl->env.Reset();
-        delete impl;
-    }
-    env_ = controller_ = webview_ = msg_token_ = nullptr;
-    if (hwnd_) {
-        KillTimer(hwnd_, 2);
-        DestroyWindow(hwnd_);
-    }
-}
-
-bool LibraryWindow::create(HINSTANCE hInstance, const std::wstring& clip_dir) {
-    hinst_ = hInstance;
-    clip_dir_ = clip_dir;
-
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = WndProc;
-    wc.hInstance = hinst_;
-    wc.lpszClassName = kWindowClass;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(kBg);
-    wc.hIcon = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
-    wc.hIconSm = LoadIconW(hinst_, MAKEINTRESOURCEW(101));
-    RegisterClassExW(&wc);
-
-    auto* impl = new LibraryWindowImpl();
-    impl->api = this;
-    impl->hinst = hinst_;
-    impl->clip_dir = clip_dir;
-    impl->clip_request = clip_request_;
-    impl->settings_request = settings_request_;
-    env_ = impl;         // impl home slot reused across callbacks
-    controller_ = impl;  // all slots alias the same Impl
-    webview_ = impl;
-    msg_token_ = impl;
-
-    hwnd_ = CreateWindowExW(0, kWindowClass, L"ClipLite", WS_OVERLAPPEDWINDOW,
-                            CW_USEDEFAULT, CW_USEDEFAULT, 1440, 900, nullptr, nullptr, hinst_,
-                            this);
-    if (!hwnd_) {
-        delete impl;
-        env_ = controller_ = webview_ = msg_token_ = nullptr;
-        return false;
-    }
-    impl->hwnd = hwnd_;
-    MONITORINFO monitor{sizeof(monitor)};
-    if (GetMonitorInfoW(MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST), &monitor)) {
-        const UINT dpi = GetDpiForWindow(hwnd_);
-        const int scale = static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
-        const int work_width = static_cast<int>(monitor.rcWork.right - monitor.rcWork.left);
-        const int work_height = static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top);
-        const int width = std::min(MulDiv(1440, scale, USER_DEFAULT_SCREEN_DPI), work_width);
-        const int height = std::min(MulDiv(900, scale, USER_DEFAULT_SCREEN_DPI), work_height);
-        SetWindowPos(hwnd_, nullptr, monitor.rcWork.left + (work_width - width) / 2,
-                     monitor.rcWork.top + (work_height - height) / 2, width, height,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
-    }
-    style_window_frame(hwnd_);
-    impl->ensure_web_started();
-    return true;
-}
-
-void LibraryWindow::show() {
-    if (!hwnd_) return;
-    auto* impl = static_cast<LibraryWindowImpl*>(env_);
-    if (impl) {
-        if (!impl->web && !impl->env_pending) impl->ensure_web_started();
-        impl->scan();
-        impl->send_clips();
-        impl->send_status();
-    }
-    ShowWindow(hwnd_, SW_SHOW);
-    SetForegroundWindow(hwnd_);
-}
-
-void LibraryWindow::hide() {
-    if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
-}
-
-bool LibraryWindow::visible() const {
-    return hwnd_ && IsWindowVisible(hwnd_);
-}
-
-void LibraryWindow::refresh_clips() {
-    auto* impl = static_cast<LibraryWindowImpl*>(env_);
-    if (!impl || !hwnd_) return;
-    if (!IsWindowVisible(hwnd_)) {
-        // Hidden: skip the disk scan and Media Foundation probes entirely.
-        // Flag stale so the next show()/page-ready handshake refreshes.
-        impl->have_clips = true;
+// A minimized window needs no pictures, no scripts and little memory.
+void LibraryWindow::Impl::sleep_browser(bool sleep) {
+    if (!controller || asleep == sleep) return;
+    ComPtr<ICoreWebView2_3> web3;
+    ComPtr<ICoreWebView2_19> web19;
+    web.As(&web3);
+    web.As(&web19);
+    if (sleep) {
+        send(L"{\"type\":\"close_player\"}");
+        asleep = true;
+        controller->put_IsVisible(FALSE);
+        if (web19)
+            web19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        if (web3) {
+            web3->TrySuspend(Callback<ICoreWebView2TrySuspendCompletedHandler>(
+                                 [](HRESULT, BOOL) -> HRESULT { return S_OK; })
+                                 .Get());
+        }
         return;
     }
-    impl->scan();
-    impl->send_clips();
-    const WebClip* newest = impl->clips.empty() ? nullptr : &impl->clips.front();
-    if (newest && impl->web) {
-        push_json(impl, L"{\"type\":\"toast\",\"text\":\"Clip saved Â· " + newest->id +
-                            L"\"}");
+    asleep = false;
+    if (web3) web3->Resume();
+    if (web19) web19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+    controller->put_IsVisible(TRUE);
+    send_status();
+    if (scanner) scanner->scan();
+}
+
+// ---------------------------------------------------------------------------
+// To the page
+// ---------------------------------------------------------------------------
+
+void LibraryWindow::Impl::send_clips() {
+    std::wstring js = L"{\"type\":\"clips\",\"clips\":[";
+    for (size_t i = 0; i < clips.size(); ++i) {
+        const WebClip& c = clips[i];
+        if (i) js += L",";
+        js += L"{\"id\":" + json_str(c.id);
+        js += L",\"game\":" + json_str(utf8_to_wide(c.game));
+        js += L",\"date\":" + json_str(utf8_to_wide(c.date));
+        js += L",\"dur\":" + json_str(c.dur);
+        js += L",\"size\":" + std::to_wstring(c.size);
+        js += L",\"ts\":" + std::to_wstring(c.time_ms);
+        js += L",\"dur_ms\":" + std::to_wstring(c.duration_ms);
+        js += L",\"thumb\":" + json_str(thumb_url(c.thumb)) + L"}";
+    }
+    send(js + L"]}");
+}
+
+void LibraryWindow::Impl::on_news() {
+    if (!scanner) return;
+    Scanner::News news = scanner->take();
+    if (news.clips) {
+        clips = std::move(*news.clips);
+        send_clips();
+    }
+    for (const auto& [id, file] : news.thumbs) {
+        for (auto& c : clips)
+            if (c.id == id) c.thumb = file;
+        send(L"{\"type\":\"thumb\",\"id\":" + json_str(id) + L",\"thumb\":" +
+             json_str(thumb_url(file)) + L"}");
     }
 }
 
-void LibraryWindow::set_clip_request(std::function<void()> fn) {
-    clip_request_ = fn;
-    if (auto* impl = static_cast<LibraryWindowImpl*>(env_)) impl->clip_request = std::move(fn);
+void LibraryWindow::Impl::send_status() {
+    std::wstring js = L"{\"type\":\"status\",\"recording\":";
+    js += json_bool(status.recording);
+    js += std::wstring(L",\"problem\":") + json_bool(status.problem);
+    js += L",\"text\":" + json_str(status.text);
+    js += L",\"hotkey\":" + json_str(status.hotkey);
+    js += L",\"hotkey_problem\":" + json_str(status.hotkey_problem);
+    if (settings) js += L",\"replay\":" + std::to_wstring(settings->recording.replay_duration_sec);
+    send(js + L"}");
 }
 
-void LibraryWindow::attach_settings(cliplite::Settings* settings, const std::string& path,
-                                    HWND notify_hwnd, UINT notify_msg) {
-    settings_ = settings;
-    settings_path_ = path;
-    settings_notify_ = notify_hwnd;
-    settings_notify_msg_ = notify_msg;
-    if (auto* impl = static_cast<LibraryWindowImpl*>(env_)) {
-        impl->settings = settings;
-        impl->settings_path = path;
-        impl->settings_notify = notify_hwnd;
-        impl->settings_notify_msg = notify_msg;
+void LibraryWindow::Impl::send_sources() {
+    if (!settings) return;
+    const auto& r = settings->recording;
+    std::wstring js = L"{\"type\":\"sources\",\"mode\":" + json_str(utf8_to_wide(r.source_mode));
+    js += L",\"window_exe\":" + json_str(utf8_to_wide(r.source_window_exe));
+    js += L",\"window_title\":" + json_str(utf8_to_wide(r.source_window_title));
+    js += L",\"display\":" + std::to_wstring(r.display_index);
+    js += L",\"displays\":[";
+    bool first = true;
+    for (const auto& [i, label] : enumerate_displays()) {
+        if (!first) js += L",";
+        first = false;
+        js += L"{\"i\":" + std::to_wstring(i) + L",\"label\":" + json_str(utf8_to_wide(label)) +
+              L"}";
+    }
+    js += L"],\"windows\":[";
+    first = true;
+    for (const auto& w : detection::enum_visible_windows()) {
+        if (!first) js += L",";
+        first = false;
+        js += L"{\"exe\":" + json_str(utf8_to_wide(w.exe_name)) + L",\"title\":" +
+              json_str(w.title) + L"}";
+    }
+    send(js + L"]}");
+}
+
+void LibraryWindow::Impl::send_settings() {
+    if (!settings) return;
+    const Settings& s = *settings;
+    std::wstring js = L"{\"type\":\"settings\"";
+    const auto number = [&js](const wchar_t* key, int value) {
+        js += std::wstring(L",\"") + key + L"\":" + std::to_wstring(value);
+    };
+    const auto flag = [&js](const wchar_t* key, bool value) {
+        js += std::wstring(L",\"") + key + L"\":" + json_bool(value);
+    };
+    number(L"replay", s.recording.replay_duration_sec);
+    number(L"fps", s.recording.fps);
+    number(L"bitrate", s.recording.bitrate_mbps);
+    number(L"resolution", s.recording.resolution);
+    number(L"desktop_volume", s.audio.desktop_volume);
+    number(L"mic_volume", s.audio.mic_volume);
+    flag(L"desktop", s.audio.desktop_enabled);
+    flag(L"mic", s.audio.mic_enabled);
+    flag(L"startup", s.general.start_with_windows);
+    flag(L"notifications", s.general.notifications);
+    flag(L"idlecap", s.general.capture_desktop_idle);
+    flag(L"gamesmaster", s.general.auto_capture);
+    js += L",\"quality\":" + json_str(utf8_to_wide(s.general.quality_preset));
+    js += L",\"hotkey\":" + json_str(utf8_to_wide(s.hotkeys.save_clip));
+    js += L",\"folder\":" + json_str(clip_dir);
+    js += L",\"games\":[";
+    bool first = true;
+    const auto game = [&](const std::string& exe, bool capture) {
+        if (!first) js += L",";
+        first = false;
+        js += L"{\"n\":" + json_str(utf8_to_wide(exe)) + L",\"c\":" + json_bool(capture) + L"}";
+    };
+    for (const auto& [exe, gs] : s.games) game(exe, gs.auto_capture);
+    if (!detected_exe.empty() && !s.games.count(detected_exe)) game(detected_exe, true);
+    send(js + L"]}");
+}
+
+void LibraryWindow::Impl::send_mics() {
+    if (!settings) return;
+    // Show the one that is really in use, also while the chosen one is unplugged.
+    const auto choice = audio::choose_mic(utf8_to_wide(settings->audio.mic_device));
+    std::wstring js = L"{\"type\":\"mics\",\"active\":" + json_str(choice.id);
+    js += std::wstring(L",\"replaced\":") + json_bool(choice.replaced) + L",\"list\":[";
+    bool first = true;
+    for (const auto& d : audio::enumerate_mics()) {
+        if (!first) js += L",";
+        first = false;
+        js += L"{\"id\":" + json_str(d.id) + L",\"name\":" + json_str(utf8_to_wide(d.name)) + L"}";
+    }
+    send(js + L"]}");
+}
+
+void LibraryWindow::Impl::send_levels() {
+    std::map<std::wstring, int> now;
+    {
+        std::lock_guard<std::mutex> lock(level_mutex);
+        now.swap(levels);
+    }
+    if (now.empty()) return;
+    std::wstring js = L"{\"type\":\"miclevels\",\"levels\":[";
+    bool first = true;
+    for (const auto& [id, pct] : now) {
+        if (!first) js += L",";
+        first = false;
+        js += L"{\"i\":" + json_str(id) + L",\"p\":" + std::to_wstring(pct) + L"}";
+    }
+    send(js + L"]}");
+}
+
+// ---------------------------------------------------------------------------
+// From the page
+// ---------------------------------------------------------------------------
+
+void LibraryWindow::Impl::store_settings() {
+    if (!settings->save(settings_path)) {
+        CL_ERROR("Settings", "could not write " + settings_path);
+        send_toast(L"The settings could not be written to the disk.");
+    }
+    changed();
+}
+
+void LibraryWindow::Impl::save_settings(const std::wstring& json) {
+    Settings& s = *settings;
+    auto& r = s.recording;
+    r.replay_duration_sec = std::clamp(extract_int(json, L"replay", r.replay_duration_sec), 5, 7200);
+    r.fps = std::clamp(extract_int(json, L"fps", r.fps), 1, 240);
+    r.bitrate_mbps = std::clamp(extract_int(json, L"bitrate", r.bitrate_mbps), 1, 200);
+    r.resolution = std::clamp(extract_int(json, L"resolution", r.resolution), 0, 4320);
+    s.audio.desktop_volume =
+        std::clamp(extract_int(json, L"desktop_volume", s.audio.desktop_volume), 0, 200);
+    s.audio.mic_volume = std::clamp(extract_int(json, L"mic_volume", s.audio.mic_volume), 0, 200);
+    s.audio.desktop_enabled = extract_bool(json, L"desktop", s.audio.desktop_enabled);
+    s.audio.mic_enabled = extract_bool(json, L"mic", s.audio.mic_enabled);
+    s.general.start_with_windows = extract_bool(json, L"startup", s.general.start_with_windows);
+    s.general.notifications = extract_bool(json, L"notifications", s.general.notifications);
+    s.general.capture_desktop_idle = extract_bool(json, L"idlecap", s.general.capture_desktop_idle);
+    s.general.auto_capture = extract_bool(json, L"gamesmaster", s.general.auto_capture);
+
+    std::wstring text;
+    if (extract_field(json, L"quality", text) &&
+        (text == L"low" || text == L"balanced" || text == L"high" || text == L"custom")) {
+        s.general.quality_preset = wide_to_utf8(text);
+    }
+    // Empty means no hotkey; anything else must be a key we can register.
+    if (extract_field(json, L"hotkey", text) &&
+        (text.empty() || parse_hotkey(wide_to_utf8(text)))) {
+        s.hotkeys.save_clip = wide_to_utf8(text);
+    }
+
+    // The games: "exe=1,exe2=0". Their other settings stay as they are.
+    if (extract_field(json, L"games", text)) {
+        size_t from = 0;
+        while (from < text.size()) {
+            const size_t comma = std::min(text.find(L',', from), text.size());
+            const std::wstring one = text.substr(from, comma - from);
+            from = comma + 1;
+            const size_t eq = one.rfind(L'=');
+            if (eq == std::wstring::npos || eq == 0) continue;
+            s.games[wide_to_utf8(one.substr(0, eq))].auto_capture = one.substr(eq + 1) == L"1";
+        }
+    }
+    store_settings();
+}
+
+void LibraryWindow::Impl::on_message(const std::wstring& json) {
+    std::wstring cmd, id;
+    if (!extract_field(json, L"cmd", cmd)) return;
+    extract_field(json, L"id", id);
+
+    if (cmd == L"jserror") {
+        std::wstring text;
+        extract_field(json, L"msg", text);
+        CL_ERROR("Library", "UI JS error: " + wide_to_utf8(text));
+    } else if (cmd == L"ready") {
+        page_ready = true;
+        send_status();
+        send_settings();
+        send_sources();
+        if (!scanner) scanner = std::make_unique<Scanner>(hwnd, clip_dir);
+        scanner->scan();
+        if (std::exchange(settings_wanted, false)) send(L"{\"type\":\"open_settings\"}");
+    } else if (cmd == L"refresh") {
+        if (scanner) scanner->scan();
+    } else if (cmd == L"clip_now") {
+        if (clip_request) clip_request();
+    } else if (cmd == L"open_folder") {
+        std::error_code ec;
+        std::filesystem::create_directories(clip_dir, ec);
+        ShellExecuteW(hwnd, L"open", clip_dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (cmd == L"get_settings") {
+        send_settings();
+    } else if (cmd == L"list_sources") {
+        send_sources();
+    } else if (cmd == L"list_mics") {
+        send_mics();
+    } else if (cmd == L"hotkey_listen") {
+        changed(extract_bool(json, L"on", false) ? 1 : 2);
+    } else if (cmd == L"mic_preview_off") {
+        KillTimer(hwnd, kLevelTimer);
+        mic_preview.reset();
+    } else if (cmd == L"mic_preview_on") {
+        std::vector<std::wstring> ids;
+        // Listening to a Bluetooth headset would ruin its sound just to draw a bar.
+        for (const auto& d : audio::enumerate_mics())
+            if (!d.bluetooth) ids.push_back(d.id);
+        mic_preview = audio::MicPreview::start(ids, [this](const std::wstring& mic, int pct) {
+            std::lock_guard<std::mutex> lock(level_mutex);
+            levels[mic] = pct;
+        });
+        SetTimer(hwnd, kLevelTimer, 100, nullptr);
+    } else if (!settings) {
+        return;
+    } else if (cmd == L"save_settings") {
+        save_settings(json);
+        send_settings();
+        send_status();
+    } else if (cmd == L"set_mic") {
+        settings->audio.mic_device = wide_to_utf8(id);
+        store_settings();
+        send_mics();
+    } else if (cmd == L"set_source") {
+        auto& r = settings->recording;
+        std::wstring mode, exe, title;
+        extract_field(json, L"mode", mode);
+        if (mode == L"window") {
+            extract_field(json, L"exe", exe);
+            extract_field(json, L"title", title);
+            r.source_mode = "window";
+            r.source_window_exe = wide_to_utf8(exe);
+            r.source_window_title = wide_to_utf8(title);
+        } else {
+            r.source_mode = "display";
+            r.display_index = std::max(0, extract_int(json, L"display", r.display_index));
+        }
+        store_settings();
+        send_sources();
+    } else if (const WebClip* clip = find(id)) {
+        if (cmd == L"play") {
+            send(L"{\"type\":\"play_url\",\"id\":" + json_str(id) + L",\"url\":" +
+                 json_str(std::wstring(L"https://") + kMediaHost + L"/" + url_escape_segment(id)) +
+                 L"}");
+        } else if (cmd == L"open") {
+            const std::wstring args = L"/select,\"" + clip->path + L"\"";
+            ShellExecuteW(hwnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        } else if (cmd == L"copy") {
+            copy_to_clipboard(*clip);
+        } else if (cmd == L"delete") {
+            jobs.push_back({clip->path, {}, 0});
+            run_jobs();
+        } else if (cmd == L"rename") {
+            std::wstring name;
+            extract_field(json, L"name", name);
+            name = trimmed(name);
+            const std::filesystem::path from(clip->path);
+            if (name == from.stem().wstring()) return;
+            if (const std::wstring problem = name_problem(name); !problem.empty()) {
+                send_toast(problem);
+                return;
+            }
+            jobs.push_back({clip->path, (from.parent_path() / (name + L".mp4")).wstring(), 0});
+            run_jobs();
+        }
     }
 }
 
-void LibraryWindow::notify_detected_game(const std::string& exe) {
-    if (auto* impl = static_cast<LibraryWindowImpl*>(env_)) impl->detected_exe = exe;
+void LibraryWindow::Impl::copy_to_clipboard(const WebClip& clip) {
+    bool copied = false;
+    if (OpenClipboard(hwnd)) {
+        EmptyClipboard();
+        const size_t bytes = sizeof(DROPFILES) + (clip.path.size() + 2) * sizeof(wchar_t);
+        if (HGLOBAL memory = GlobalAlloc(GHND, bytes)) {
+            auto* files = static_cast<DROPFILES*>(GlobalLock(memory));
+            files->pFiles = sizeof(DROPFILES);
+            files->fWide = TRUE;
+            std::copy(clip.path.begin(), clip.path.end(), reinterpret_cast<wchar_t*>(files + 1));
+            GlobalUnlock(memory);
+            copied = SetClipboardData(CF_HDROP, memory) != nullptr;
+            if (!copied) GlobalFree(memory);
+        }
+        CloseClipboard();
+    }
+    send_toast(copied ? L"Clip copied. Paste it into a chat or a folder."
+                      : L"The clipboard is in use by another program. Try again.");
 }
 
-void LibraryWindow::open_settings_ui() {
-    if (!hwnd_) return;
-    if (!IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_SHOW);
-    auto* impl = static_cast<LibraryWindowImpl*>(env_);
-    if (impl) push_json(impl, L"{\"type\":\"open_settings\"}");
+// Renames and deletes. While a player still holds the file, tries again shortly.
+void LibraryWindow::Impl::run_jobs() {
+    std::vector<FileJob> waiting;
+    bool done = false;
+    for (FileJob& job : std::exchange(jobs, {})) {
+        std::wstring problem;
+        bool ok = false;
+        if (job.new_path.empty()) {
+            std::wstring from = job.path;
+            from.append(2, L'\0');
+            SHFILEOPSTRUCTW op{};
+            op.hwnd = hwnd;
+            op.wFunc = FO_DELETE;
+            op.pFrom = from.c_str();
+            op.fFlags = FOF_ALLOWUNDO | FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI;
+            // Try the file first: the shell takes seconds to give up on one in use.
+            HANDLE file = CreateFileW(job.path.c_str(), DELETE, 0, nullptr, OPEN_EXISTING, 0,
+                                      nullptr);
+            if (file != INVALID_HANDLE_VALUE) {
+                CloseHandle(file);
+                ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+            } else {
+                ok = GetLastError() == ERROR_FILE_NOT_FOUND;
+            }
+            problem = L"The clip could not be deleted. Is another program using it?";
+            if (ok) {
+                delete_clip_sidecars(job.path);
+                send_toast(L"Moved to the Recycle Bin");
+            }
+        } else {
+            ok = MoveFileW(job.path.c_str(), job.new_path.c_str()) != 0;
+            const DWORD error = ok ? 0 : GetLastError();
+            problem = L"The clip could not be renamed. Is another program using it?";
+            if (error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS) {
+                problem = L"There already is a clip with that name.";
+                job.tries = kFileTries;
+            }
+            if (ok) {
+                std::error_code ec;
+                for (const wchar_t* extra : {L".apps.json", L".edit.json"})
+                    std::filesystem::rename(job.path + extra, job.new_path + extra, ec);
+                std::filesystem::rename(job.path.substr(0, job.path.size() - 4) + L".stems",
+                                        job.new_path.substr(0, job.new_path.size() - 4) + L".stems",
+                                        ec);
+                send_toast(L"Clip renamed");
+            }
+        }
+        if (ok) {
+            done = true;
+        } else if (++job.tries < kFileTries) {
+            waiting.push_back(job);
+        } else {
+            send_toast(problem);
+        }
+    }
+    jobs = std::move(waiting);
+    if (jobs.empty()) KillTimer(hwnd, kFileTimer);
+    else SetTimer(hwnd, kFileTimer, 100, nullptr);
+    if (done && scanner) scanner->scan();
 }
 
-void LibraryWindow::set_settings_request(std::function<void()> fn) {
-    settings_request_ = fn;
-    if (auto* impl = static_cast<LibraryWindowImpl*>(env_)) impl->settings_request = std::move(fn);
-}
+// ---------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------
 
-void LibraryWindow::push_status(bool recording, const std::string& game,
-                                const std::string& hotkey) {
-    auto* impl = static_cast<LibraryWindowImpl*>(env_);
-    if (!impl) return;
-    impl->recording = recording;
-    impl->game = cliplite::util::utf8_to_wide(game);
-    impl->hotkey = cliplite::util::utf8_to_wide(hotkey);
-    impl->send_status();
-}
-
-LRESULT CALLBACK LibraryWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    auto* self = reinterpret_cast<LibraryWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-
+LRESULT CALLBACK LibraryWindow::Impl::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_NCCREATE) {
-        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
-        self = static_cast<LibraryWindow*>(cs->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        auto* impl = static_cast<Impl*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        impl->hwnd = hwnd;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(impl));
     }
-    if (!self) return DefWindowProcW(hwnd, msg, wp, lp);
+    auto* impl = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    return impl ? impl->on_window_message(msg, wp, lp) : DefWindowProcW(hwnd, msg, wp, lp);
+}
 
+LRESULT LibraryWindow::Impl::on_window_message(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_GETMINMAXINFO: {
             auto* bounds = reinterpret_cast<MINMAXINFO*>(lp);
@@ -1255,43 +1080,166 @@ LRESULT CALLBACK LibraryWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             bounds->ptMinTrackSize.y = MulDiv(520, scale, USER_DEFAULT_SCREEN_DPI);
             MONITORINFO monitor{sizeof(monitor)};
             if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
-                bounds->ptMinTrackSize.x = std::min(bounds->ptMinTrackSize.x,
-                                                  monitor.rcWork.right - monitor.rcWork.left);
-                bounds->ptMinTrackSize.y = std::min(bounds->ptMinTrackSize.y,
-                                                  monitor.rcWork.bottom - monitor.rcWork.top);
+                bounds->ptMinTrackSize.x = std::min(
+                    bounds->ptMinTrackSize.x, monitor.rcWork.right - monitor.rcWork.left);
+                bounds->ptMinTrackSize.y = std::min(
+                    bounds->ptMinTrackSize.y, monitor.rcWork.bottom - monitor.rcWork.top);
             }
             return 0;
         }
-        case WM_SIZE: {
-            auto* impl = static_cast<LibraryWindowImpl*>(self->impl_slot());
-            if (impl && impl->controller) {
-                RECT rc;
+        case WM_SIZE:
+            if (wp == SIZE_MINIMIZED) {
+                sleep_browser(true);
+            } else if (controller) {
+                RECT rc{};
                 GetClientRect(hwnd, &rc);
-                impl->controller->put_Bounds(rc);
+                controller->put_Bounds(rc);
+                sleep_browser(false);
             }
             return 0;
+        case WM_MOVE:
+            if (controller) controller->NotifyParentWindowPositionChanged();
+            return 0;
+        case WM_DPICHANGED: {
+            const RECT* rc = reinterpret_cast<const RECT*>(lp);
+            SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left,
+                         rc->bottom - rc->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
         }
+        case WM_SETFOCUS:
+            if (controller) controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            return 0;
         case WM_TIMER:
-            if (wp == 2) {
-                auto* impl2 = static_cast<LibraryWindowImpl*>(self->impl_slot());
-                if (impl2) impl2->poll_mic_levels();
-            }
+            if (wp == kLevelTimer) send_levels();
+            if (wp == kFileTimer) run_jobs();
             return 0;
-        case WM_ERASEBKGND:
-            return TRUE;
-        case WM_CLOSE: {
-            auto* implc = static_cast<LibraryWindowImpl*>(self->impl_slot());
-            if (implc) {
-                implc->shutdown_web();       // free the WebView2 stack while hidden
-                implc->mic_preview.reset();  // stop WASAPI mic-preview threads too
-            }
-            ShowWindow(hwnd, SW_HIDE);
+        case WM_LIBRARY_NEWS:
+            on_news();
+            return 0;
+        case WM_BROWSER_GONE: {
+            const ULONGLONG now = GetTickCount64();
+            const bool again = last_crash != 0 && now - last_crash < 10'000;
+            last_crash = now;
+            CL_ERROR("Library", "the browser process ended unexpectedly");
+            stop_browser();
+            if (!IsWindowVisible(hwnd)) return 0;
+            if (again) ShowWindow(hwnd, SW_HIDE);
+            else start_browser();
             return 0;
         }
-        case WM_DESTROY:
+        case WM_CLOSE:
+            ShowWindow(hwnd, SW_HIDE);
+            stop_browser();
+            if (closed) closed();
             return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LibraryWindow::LibraryWindow() : impl_(std::make_shared<Impl>()) {}
+
+LibraryWindow::~LibraryWindow() {
+    if (!impl_->hwnd) return;
+    impl_->stop_browser();
+    SetWindowLongPtrW(impl_->hwnd, GWLP_USERDATA, 0);
+    DestroyWindow(impl_->hwnd);
+}
+
+bool LibraryWindow::create(HINSTANCE instance, const std::wstring& clip_dir,
+                           const std::wstring& data_dir) {
+    impl_->clip_dir = clip_dir;
+    impl_->data_dir = data_dir;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = Impl::WndProc;
+    wc.hInstance = instance;
+    wc.lpszClassName = kWindowClass;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = CreateSolidBrush(kBg);
+    wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(101));
+    wc.hIconSm = wc.hIcon;
+    RegisterClassExW(&wc);
+
+    const HWND hwnd = CreateWindowExW(0, kWindowClass, L"ClipLite", WS_OVERLAPPEDWINDOW,
+                                      CW_USEDEFAULT, CW_USEDEFAULT, 1440, 900, nullptr, nullptr,
+                                      instance, impl_.get());
+    if (!hwnd) return false;
+    MONITORINFO monitor{sizeof(monitor)};
+    if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &monitor)) {
+        const UINT dpi = GetDpiForWindow(hwnd);
+        const int scale = static_cast<int>(dpi ? dpi : USER_DEFAULT_SCREEN_DPI);
+        const int work_w = static_cast<int>(monitor.rcWork.right - monitor.rcWork.left);
+        const int work_h = static_cast<int>(monitor.rcWork.bottom - monitor.rcWork.top);
+        const int w = std::min(MulDiv(1280, scale, USER_DEFAULT_SCREEN_DPI), work_w);
+        const int h = std::min(MulDiv(820, scale, USER_DEFAULT_SCREEN_DPI), work_h);
+        SetWindowPos(hwnd, nullptr, monitor.rcWork.left + (work_w - w) / 2,
+                     monitor.rcWork.top + (work_h - h) / 2, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    style_window_frame(hwnd);
+    return true;
+}
+
+void LibraryWindow::show() {
+    if (!impl_->hwnd) return;
+    ShowWindow(impl_->hwnd, IsIconic(impl_->hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(impl_->hwnd);
+    impl_->start_browser();
+}
+
+void LibraryWindow::open_settings_ui() {
+    if (impl_->page_ready && !impl_->asleep) {
+        impl_->send(L"{\"type\":\"open_settings\"}");
+    } else {
+        impl_->settings_wanted = true;  // as soon as the page is there
+    }
+    show();
+    if (impl_->page_ready && std::exchange(impl_->settings_wanted, false))
+        impl_->send(L"{\"type\":\"open_settings\"}");
+}
+
+void LibraryWindow::set_clip_request(std::function<void()> fn) {
+    impl_->clip_request = std::move(fn);
+}
+
+void LibraryWindow::set_closed(std::function<void()> fn) {
+    impl_->closed = std::move(fn);
+}
+
+void LibraryWindow::attach_settings(cliplite::Settings* settings, const std::string& path,
+                                    HWND notify_hwnd, UINT notify_msg) {
+    impl_->settings = settings;
+    impl_->settings_path = path;
+    impl_->notify_hwnd = notify_hwnd;
+    impl_->notify_msg = notify_msg;
+}
+
+void LibraryWindow::push_status(const StatusView& status) {
+    if (impl_->status == status) return;
+    impl_->status = status;
+    impl_->send_status();
+}
+
+void LibraryWindow::clip_saved(const std::wstring& path) {
+    impl_->send_toast(L"Clip saved \u00B7 " + std::filesystem::path(path).stem().wstring());
+    if (impl_->scanner) impl_->scanner->scan();
+}
+
+void LibraryWindow::toast(const std::wstring& text) {
+    impl_->send_toast(text);
+}
+
+void LibraryWindow::notify_detected_game(const std::string& exe) {
+    impl_->detected_exe = exe;
+}
+
+void LibraryWindow::scan_now() {
+    impl_->clips = list_clips(impl_->clip_dir);
+}
+
+std::size_t LibraryWindow::clip_count() const {
+    return impl_->clips.size();
 }
 
 }  // namespace cliplite::ui

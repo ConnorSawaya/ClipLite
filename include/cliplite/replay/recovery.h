@@ -5,8 +5,8 @@
 
 namespace cliplite::replay {
 
-// Deletes orphaned temporary segment files left in the buffer directory by a
-// previous crash (anything matching segment_*.tmp.mp4). Call at startup.
+// Deletes buffer files a previous run left behind (chunk_*.bin, and the segment_*
+// files of older versions). Call at startup.
 void cleanup_buffer(const std::wstring& buffer_dir);
 
 // Free space (bytes) on the volume containing `path`, or -1 on failure.

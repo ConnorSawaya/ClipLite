@@ -1,276 +1,301 @@
-// Replay recorder end-to-end test: captures the real desktop + loopback audio
-// for ~4 s, then saves the previous 2 s as a clip and verifies the MP4.
+// Replay recorder end-to-end test: records the real desktop and sound for a few
+// seconds, saves clips and checks the files. Changes nothing on the screen and
+// makes no sound.
+//
+//   cliplite_replay_test                          the test
+//   cliplite_replay_test --soak <s> <replay_s>    records for <s> seconds and prints
+//                                                 what that costs; keeps one clip
 
 #include <windows.h>
 #include <objbase.h>
+#include <psapi.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
 
+#include "cliplite/audio/pcm_decode.h"
+#include "cliplite/capture/dxgi_capture.h"
+#include "cliplite/encoder/aac_encoder.h"
+#include "cliplite/encoder/h264_encoder.h"
 #include "cliplite/library/clip_library.h"
+#include "cliplite/library/thumbnails.h"
 #include "cliplite/log.h"
+#include "cliplite/replay/clip_layout.h"
+#include "cliplite/replay/frame_pacer.h"
+#include "cliplite/replay/packet_ring.h"
 #include "cliplite/replay/replay_recorder.h"
+#include "cliplite/util/win_utf8.h"
 
 namespace {
-std::string wide_to_utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    if (!s.empty() && s.back() == '\0') s.pop_back();
-    return s;
+
+using cliplite::replay::RecorderConfig;
+using cliplite::replay::RecorderNotice;
+using cliplite::replay::ReplayRecorder;
+using cliplite::util::wide_to_utf8;
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& what) {
+    std::printf("  %s: %s\n", ok ? "ok" : "FAIL", what.c_str());
+    if (!ok) ++g_failures;
 }
+
+double cpu_seconds() {
+    FILETIME a{}, b{}, kernel{}, user{};
+    GetProcessTimes(GetCurrentProcess(), &a, &b, &kernel, &user);
+    const auto value = [](const FILETIME& t) {
+        return (static_cast<double>(t.dwHighDateTime) * 4294967296.0 + t.dwLowDateTime) / 1e7;
+    };
+    return value(kernel) + value(user);
+}
+
+DWORD handles() {
+    DWORD n = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &n);
+    return n;
+}
+
+int chunk_files(const std::wstring& dir) {
+    int n = 0;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+        n += it->path().filename().wstring().rfind(L"chunk_", 0) == 0;
+    return n;
+}
+
+void record(ReplayRecorder& rec, DWORD ms) {
+    const ULONGLONG end = GetTickCount64() + ms;
+    while (GetTickCount64() < end) {
+        if (!rec.tick()) {
+            check(false, "tick: " + rec.error());
+            return;
+        }
+    }
+}
+
+void check_clip(const std::wstring& clip, int64_t least_ms, int64_t most_ms) {
+    check(!clip.empty(), "clip saved: " + wide_to_utf8(clip));
+    if (clip.empty()) return;
+    std::ifstream in(clip, std::ios::binary);
+    char head[12] = {};
+    in.read(head, sizeof(head));
+    check(in.good() && std::memcmp(head + 4, "ftyp", 4) == 0, "starts like an MP4 file");
+    in.close();
+    const int64_t ms = cliplite::library::ClipLibrary::probe_duration_ms(clip);
+    check(ms >= least_ms && ms <= most_ms, "lasts " + std::to_string(ms) + " ms (" +
+                                               std::to_string(least_ms) + " to " +
+                                               std::to_string(most_ms) + ")");
+    const HBITMAP picture = cliplite::library::generate_thumbnail(clip, 320, 180);
+    check(picture != nullptr, "its first picture decodes");
+    if (picture) DeleteObject(picture);
+}
+
+int soak(const RecorderConfig& base, int seconds, int replay_s) {
+    RecorderConfig cfg = base;
+    cfg.replay_ms = static_cast<uint32_t>(replay_s) * 1000;
+    ReplayRecorder rec;
+    if (!rec.start(cfg)) {
+        std::printf("start failed: %s\n", rec.error().c_str());
+        return 1;
+    }
+    record(rec, 5000);
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+    for (int done = 5; done < seconds;) {
+        const int step = std::min(10, seconds - done);
+        const double cpu = cpu_seconds();
+        record(rec, static_cast<DWORD>(step) * 1000);
+        done += step;
+        PROCESS_MEMORY_COUNTERS_EX m{};
+        m.cb = sizeof(m);
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&m),
+                             sizeof(m));
+        std::printf("%4d s  buffered %5.1f s  cpu %5.2f%% of a core  WS %5.1f MB  commit %6.1f MB  "
+                    "handles %lu\n",
+                    done, rec.buffered_ms() / 1000.0, (cpu_seconds() - cpu) * 100 / step,
+                    m.WorkingSetSize / 1048576.0, m.PrivateUsage / 1048576.0, handles());
+        std::fflush(stdout);
+    }
+    const std::wstring clip = rec.save_clip();
+    std::printf("clip %s\n", wide_to_utf8(clip).c_str());
+    return clip.empty() ? 1 : 0;
+}
+
+// Builds a clip with a click at exactly 1 s and 2 s and looks where it ends up.
+void check_sound_position(const std::wstring& dir) {
+    using namespace cliplite;
+    using namespace cliplite::replay;
+    capture::DxgiDesktopDuplication screen;
+    encoder::H264Encoder video;
+    encoder::AacEncoder sound;
+    PacketRing ring;
+    encoder::H264Config cfg;
+    cfg.width = 640;
+    cfg.height = 360;
+    constexpr int64_t kSlots = 300;
+    const bool ready =
+        screen.start(0) && ring.start(dir, 10000, cfg.fps, cfg.bitrate_bps) &&
+        video.start(screen.device(), cfg,
+                    [&](const std::vector<uint8_t>& data, int64_t time, bool key) {
+                        ring.append_picture(data.data(), static_cast<uint32_t>(data.size()),
+                                            (time * 60 + kHnsPerSecond / 2) / kHnsPerSecond, key);
+                    }) &&
+        sound.start([&](const uint8_t* data, uint32_t size) { ring.append_sound(data, size); });
+    check(ready, "encoders start");
+    if (!ready) return;
+
+    for (int64_t slot = 0; slot < kSlots; ++slot) {
+        std::vector<float> pcm(1600, 0.0f);
+        // Clip time 0 will be slot 120, so clicks go to 3 s and 4 s.
+        if (slot == 180 || slot == 240) pcm[0] = pcm[1] = 0.9f;
+        sound.encode(pcm.data(), 800);
+        ID3D11Texture2D* texture = nullptr;
+        uint32_t slice = 0;
+        Microsoft::WRL::ComPtr<IMFSample> picture;
+        for (int i = 0; i < 200 && !picture; ++i) {
+            picture = video.new_picture(&texture, &slice);
+            if (!picture) Sleep(5);
+        }
+        if (picture) video.submit(picture.Get(), slot * kHnsPerSecond / 60, slot % 60 == 0);
+    }
+    check(ring.wait_for(kSlots - 1, 230, 3000), "everything is encoded");
+    ClipFormat format;
+    format.width = cfg.width;
+    format.height = cfg.height;
+    format.sps = video.headers().sps;
+    format.pps = video.headers().pps;
+    format.audio_config = sound.config();
+    const auto snapshot = ring.snapshot();
+    const ClipLayout clip =
+        plan_clip(snapshot.packets(), 130, kSlots, 60, encoder::AacEncoder::kDelay);
+    check(clip.first_slot == 120, "starts at a key picture that was asked for");
+    const auto header = build_mp4_header(clip, format);
+    const std::wstring path = dir + L"\\click.mp4";
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    DWORD done = 0;
+    WriteFile(file, header.data(), static_cast<DWORD>(header.size()), &done, nullptr);
+    for (const auto& range : clip.ranges) snapshot.copy_to(file, range);
+    CloseHandle(file);
+
+    const std::vector<float> pcm = audio::decode_audio_range(path, 0, 3000);
+    for (const int64_t want : {48000, 96000}) {
+        int64_t loudest = 0;
+        for (int64_t i = want - 12000; i < want + 12000; ++i) {
+            if (static_cast<size_t>(i) * 2 >= pcm.size()) break;
+            if (std::fabs(pcm[i * 2]) > std::fabs(pcm[loudest * 2])) loudest = i;
+        }
+        std::printf("  click wanted at frame %lld, found at %lld\n", static_cast<long long>(want),
+                    static_cast<long long>(loudest));
+        // Windows' decoder plays the part of the first packet that belongs before
+        // the clip; browsers and ffmpeg skip it as the file says.
+        const int64_t off = loudest - want;
+        check(std::llabs(off) <= 48 || std::llabs(off - clip.audio_skip) <= 48,
+              "sound is in place (skip " + std::to_string(clip.audio_skip) + " frames)");
+    }
+    if (!GetEnvironmentVariableW(L"CLIPLITE_KEEP_REPLAY_TEST", nullptr, 0)) DeleteFileW(path.c_str());
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     cliplite::log::init("cliplite_replay_test.log");
-    int failures = 0;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
-    cliplite::replay::RecorderConfig cfg;
-    cfg.fps = 15;
-    cfg.video_bitrate_bps = 8'000'000;
-    cfg.sample_rate = 48000;
-    cfg.channels = 2;
-    cfg.buffer_dir = L".";
-    cfg.clip_dir = L".";
-    cfg.segment_ms = 1000;
+    const std::wstring dir = std::filesystem::current_path().wstring() + L"\\replay_test";
+    std::filesystem::create_directories(dir);
+    RecorderConfig cfg;
+    cfg.buffer_dir = dir;
+    cfg.clip_dir = dir;
     cfg.replay_ms = 2000;
-    cfg.stem_capture = true;  // exercise the per-app stem lifecycle (silent-safe)
+    cfg.mic_enabled = true;
+
+    if (argc >= 4 && std::strcmp(argv[1], "--soak") == 0)
+        return soak(cfg, std::atoi(argv[2]), std::atoi(argv[3]));
+
+    std::printf("graphics card encoder, desktop sound and a microphone that is gone\n");
     {
-        // CLIPLITE_TEST_MIC=1 replicates mic-on user chains (mixing path).
-        wchar_t mic[2] = {0};
-        if (GetEnvironmentVariableW(L"CLIPLITE_TEST_MIC", mic, 2) != 0) {
-            cfg.mic_enabled = true;
-            std::printf("mic enabled for this run\n");
-        }
-    }
-
-    cliplite::replay::ReplayRecorder rec;
-    if (!rec.start(cfg)) {
-        std::printf("FAIL recorder start\n");
-        ++failures;
-    } else {
-        std::printf("recording %ux%u for ~4s\n", rec.width(), rec.height());
-        const ULONGLONG t0 = GetTickCount64();
-        POINT p0{};
-        GetCursorPos(&p0);
-        int ticks = 0;
-        while (GetTickCount64() - t0 < 4000) {
-            // Nudge the cursor to force desktop redraws (guarantees new frames).
-            SetCursorPos(p0.x + (ticks % 40), p0.y + ((ticks / 40) % 2));
-            if (!rec.tick()) {
-                std::printf("FAIL tick\n");
-                ++failures;
-                break;
-            }
-            ++ticks;
-            Sleep(16);
-        }
-        SetCursorPos(p0.x, p0.y);
-        std::printf("ticks=%d buffered_ms=%lld\n", ticks, static_cast<long long>(rec.buffered_ms()));
-
-        // Static-screen phase: no cursor nudges, no forced redraws. A healthy
-        // recorder keeps the media timeline paced to wall clock here (gap
-        // filled); without that, the saved window comes back far too short.
-        const ULONGLONG t1 = GetTickCount64();
-        while (GetTickCount64() - t1 < 2500) {
-            if (!rec.tick()) {
-                std::printf("FAIL tick (static phase)\n");
-                ++failures;
-                break;
-            }
-            ++ticks;
-            Sleep(16);
-        }
-        std::printf("ticks=%d buffered_ms=%lld (after static phase)\n", ticks,
-                    static_cast<long long>(rec.buffered_ms()));
-
+        std::atomic<int> notices{0};
+        cfg.mic_device = L"{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}";
+        cfg.on_notice = [&](RecorderNotice, const std::string& name) {
+            std::printf("  notice: using \"%s\"\n", name.c_str());
+            ++notices;
+        };
+        ReplayRecorder rec;
+        const bool started = rec.start(cfg);
+        check(started, "starts " + rec.error());
+        check(notices == 1, "says once that the microphone was replaced");
+        rec.set_game_name("Test: Game");
+        record(rec, 4500);
         const std::wstring clip = rec.save_clip();
-        if (clip.empty()) {
-            std::printf("FAIL save_clip returned empty\n");
-            ++failures;
-        } else {
-            const std::string path = wide_to_utf8(clip);
-            std::printf("clip=%s\n", path.c_str());
-            std::ifstream in(path, std::ios::binary | std::ios::ate);
-            if (!in) {
-                std::printf("FAIL clip file missing\n");
-                ++failures;
-            } else {
-                const std::streamoff size = in.tellg();
-                in.seekg(0);
-                char hdr[12] = {0};
-                in.read(hdr, sizeof(hdr));
-                const bool ftyp = std::memcmp(hdr + 4, "ftyp", 4) == 0;
-                std::printf("clip size=%lld ftyp=%s\n", static_cast<long long>(size),
-                            ftyp ? "yes" : "no");
-                if (size < 500 || !ftyp) {
-                    std::printf("FAIL clip invalid\n");
-                    ++failures;
-                } else {
-                    std::printf("PASS clip written (verify with ffprobe)\n");
-                }
-                in.close();
-            }
-            // Length check: a 2000ms replay window must come back ~2000ms.
-            // This is the regression test for short-clip reports.
-            {
-                const int64_t dur =
-                    cliplite::library::ClipLibrary::probe_duration_ms(clip);
-                std::printf("clip duration=%lld ms (want ~2000)\n",
-                            static_cast<long long>(dur));
-                if (dur < 1500 || dur > 2500) {
-                    std::printf("FAIL clip length off\n");
-                    ++failures;
-                }
-            }
-            // Per-clip app sidecar: must exist (content may be [] on a silent
-            // machine, so only existence + JSON shape are asserted here).
-            const std::wstring sidecar = clip + L".apps.json";
-            std::ifstream side(sidecar, std::ios::binary | std::ios::ate);
-            if (!side) {
-                std::printf("FAIL app sidecar missing\n");
-                ++failures;
-            } else {
-                const std::streamoff n = side.tellg();
-                side.seekg(0);
-                std::string body(static_cast<size_t>(n > 0 ? n : 0), '\0');
-                side.read(body.data(), n);
-                const bool shape = body.rfind("{\"apps\":[", 0) == 0 &&
-                                   !body.empty() && body.back() == '}';
-                const bool stems_key = body.find("\"stems\":") != std::string::npos;
-                std::printf("sidecar bytes=%lld shape=%s stems=%s\n",
-                            static_cast<long long>(n), shape ? "yes" : "no",
-                            stems_key ? "yes" : "no");
-                if (!shape || !stems_key) {
-                    std::printf("FAIL app sidecar malformed\n");
-                    ++failures;
-                }
-                // Mic layer: a mic-enabled run must list the Microphone row
-                // with a real stem, or editor remixes would silently drop the
-                // voice (the bug this guards).
-                {
-                    wchar_t micenv[2] = {0};
-                    if (GetEnvironmentVariableW(L"CLIPLITE_TEST_MIC", micenv, 2) != 0) {
-                        const bool has_mic =
-                            body.find("\"exe\":\"Microphone\"") != std::string::npos;
-                        const bool mic_stem_true =
-                            body.find("\"exe\":\"Microphone\"") != std::string::npos &&
-                            body.find("\"stem\":true", body.find("\"exe\":\"Microphone\"")) !=
-                                std::string::npos &&
-                            body.find("\"stem\":true", body.find("\"exe\":\"Microphone\"")) <
-                                body.find("}", body.find("\"exe\":\"Microphone\""));
-                        std::printf("mic run: sidecar lists Microphone=%s stem=%s\n",
-                                    has_mic ? "yes" : "no",
-                                    mic_stem_true ? "true" : "false/other");
-                        if (!has_mic || !mic_stem_true) {
-                            std::printf("FAIL mic layer missing from sidecar\n");
-                            ++failures;
-                        }
-                    }
-                }
-                side.close();
-            }
-            // Stem snapshot dir must exist next to the clip (may hold 0 wavs
-            // on a silent machine, but the dir itself proves the path ran).
-            const std::wstring snap_dir = clip.substr(0, clip.size() - 4) + L".stems";
-            {
-                std::error_code ec;
-                if (!std::filesystem::is_directory(snap_dir, ec)) {
-                    std::printf("FAIL stem snapshot dir missing\n");
-                    ++failures;
-                } else {
-                    size_t wavs = 0;
-                    bool mic_wav = false;
-                    for (const auto& entry :
-                         std::filesystem::directory_iterator(snap_dir, ec)) {
-                        if (ec) break;
-                        if (!entry.is_regular_file(ec)) continue;
-                        ++wavs;
-                        const std::wstring name = entry.path().filename().wstring();
-                        if (name.find(L".app_4294967294.wav") != std::wstring::npos &&
-                            entry.file_size(ec) > 44) {
-                            mic_wav = true;
-                        }
-                    }
-                    std::printf("ok: snapshot dir holds %zu wav(s), mic_stem=%s\n", wavs,
-                                mic_wav ? "yes" : "no");
-                    wchar_t micenv2[2] = {0};
-                    if (GetEnvironmentVariableW(L"CLIPLITE_TEST_MIC", micenv2, 2) != 0 &&
-                        !mic_wav) {
-                        std::printf("FAIL mic stem wav missing\n");
-                        ++failures;
-                    }
-                }
-                wchar_t keep0[2] = {0};
-                if (GetEnvironmentVariableW(L"CLIPLITE_KEEP_REPLAY_TEST", keep0, 2) == 0) {
-                    std::filesystem::remove_all(snap_dir, ec);
-                } else {
-                    std::printf("kept %s\n", wide_to_utf8(snap_dir).c_str());
-                }
-            }
-            wchar_t keep[2] = {0};
-            const bool keep_clip =
-                GetEnvironmentVariableW(L"CLIPLITE_KEEP_REPLAY_TEST", keep, 2) != 0;
-            if (!keep_clip) {
-                DeleteFileW(sidecar.c_str());
-            } else {
-                std::printf("kept %s\n", path.c_str());
-                std::printf("kept %s\n", wide_to_utf8(sidecar).c_str());
-            }
-            bool removed = keep_clip;
-            for (int attempt = 0; attempt < 10 && !removed; ++attempt) {
-                removed = (DeleteFileW(clip.c_str()) != 0);
-                if (!removed) Sleep(100);
-            }
-        }
+        check(clip.find(L"Test_ Game_") != std::wstring::npos, "is named after the game");
+        check_clip(clip, 2000, 3200);
+        // Straight on: recording was never interrupted, so this one is full too.
+        const std::wstring second = rec.save_clip();
+        check_clip(second, 2000, 3200);
+        record(rec, 3000);
+        check(chunk_files(dir) <= 4, "old buffer files are gone (" +
+                                         std::to_string(chunk_files(dir)) + " left)");
         rec.stop();
-        // Stem lifecycle leak check: no segment_*.app_*.wav may survive stop(),
-        // whether or not any app was audible during the run. Skipped when the
-        // caller asked to keep artifacts for inspection.
-        wchar_t keep_leak[2] = {0};
-        const bool keep_artifacts =
-            GetEnvironmentVariableW(L"CLIPLITE_KEEP_REPLAY_TEST", keep_leak, 2) != 0;
-        if (!keep_artifacts) {
-            bool leaked = false;
-            std::error_code ec;
-            for (const auto& entry : std::filesystem::directory_iterator(L".", ec)) {
-                if (ec) break;
-                if (!entry.is_regular_file(ec)) continue;
-                const std::wstring name = entry.path().filename().wstring();
-                if (name.rfind(L"segment_", 0) == 0 &&
-                    name.find(L".app_") != std::wstring::npos && name.size() >= 4 &&
-                    name.compare(name.size() - 4, 4, L".wav") == 0) {
-                    std::printf("FAIL leaked stem file %ls\n", name.c_str());
-                    leaked = true;
-                }
-            }
-            for (const auto& entry : std::filesystem::directory_iterator(L".", ec)) {
-                if (ec) break;
-                if (!entry.is_directory(ec)) continue;
-                const std::wstring name = entry.path().filename().wstring();
-                if (name.size() >= 6 &&
-                    name.compare(name.size() - 6, 6, L".stems") == 0) {
-                    std::printf("FAIL leaked snapshot dir %ls\n", name.c_str());
-                    leaked = true;
-                }
-            }
-            if (leaked) {
-                ++failures;
-            } else {
-                std::printf("ok: no stem files leaked\n");
-            }
-        }
+        check(chunk_files(dir) == 0, "stopping removes the buffer");
+
+        check(rec.start(cfg), "starts again");
+        record(rec, 1500);
+        std::wstring last;
+        rec.save_clip_async([&](const std::wstring& path) { last = path; });
+        rec.stop();  // right away: the clip must still be written
+        check_clip(last, 1000, 2500);
+        DeleteFileW(clip.c_str());
+        DeleteFileW(second.c_str());
+        DeleteFileW(last.c_str());
     }
 
-    std::printf(failures == 0 ? "REPLAY SELFTEST PASS\n" : "REPLAY SELFTEST FAIL (%d failures)\n",
-                failures);
+    std::printf("software encoder, half size, no sound\n");
+    {
+        RecorderConfig soft = cfg;
+        soft.hardware_encoder = false;
+        soft.max_height = 540;
+        soft.fps = 30;
+        soft.desktop_audio = false;
+        soft.mic_enabled = false;
+        ReplayRecorder rec;
+        const bool started = rec.start(soft);
+        check(started, "starts " + rec.error());
+        check(rec.height() == 540, "is scaled to 540 lines");
+        record(rec, 4000);
+        const std::wstring clip = rec.save_clip();
+        check_clip(clip, 2000, 3500);
+        DeleteFileW(clip.c_str());
+    }
+
+    std::printf("sound and picture belong together\n");
+    check_sound_position(dir);
+
+    std::printf("things that cannot work\n");
+    {
+        ReplayRecorder rec;
+        check(rec.save_clip().empty(), "no clip without a recording");
+        RecorderConfig bad = cfg;
+        bad.source_mode = "window";
+        bad.source_window_exe = "no-such-program.exe";
+        bool refused = !rec.start(bad);
+        check(refused && !rec.error().empty(), "a closed window is reported: " + rec.error());
+        bad = cfg;
+        bad.buffer_dir = L"Z:\\no\\such\\folder";
+        refused = !rec.start(bad);
+        check(refused && !rec.error().empty(), "a missing folder is reported: " + rec.error());
+    }
+
+    std::printf(g_failures == 0 ? "REPLAY SELFTEST PASS\n" : "REPLAY SELFTEST FAIL (%d failures)\n",
+                g_failures);
     cliplite::log::shutdown();
     CoUninitialize();
-    return failures == 0 ? 0 : 1;
+    return g_failures == 0 ? 0 : 1;
 }
