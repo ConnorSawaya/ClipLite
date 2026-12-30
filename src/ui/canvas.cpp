@@ -127,6 +127,11 @@ void Canvas::destroy() {
     d3d_.Reset();
 }
 
+void Canvas::trim() {
+    ComPtr<IDXGIDevice3> dxgi;
+    if (d3d_ && SUCCEEDED(d3d_.As(&dxgi))) dxgi->Trim();
+}
+
 bool Canvas::make_target() {
     RECT rc{};
     GetClientRect(window_, &rc);

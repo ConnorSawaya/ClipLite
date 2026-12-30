@@ -30,6 +30,7 @@ constexpr UINT WM_WINDOW_LATER = WM_APP + 23;   // see Impl::later
 constexpr UINT_PTR kLevelTimer = 2;
 constexpr UINT_PTR kFileTimer = 3;
 constexpr UINT_PTR kSlowTimer = 4;  // caret, toast, player controls
+constexpr UINT_PTR kSettledTimer = 5;  // the window has just been opened
 
 // The colours, from DESIGN.md.
 struct Palette {

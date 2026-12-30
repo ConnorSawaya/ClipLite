@@ -190,6 +190,7 @@ void LibraryWindow::Impl::start() {
         sort_clips();
     };
     SetTimer(hwnd, kSlowTimer, 500, nullptr);
+    SetTimer(hwnd, kSettledTimer, 2500, nullptr);
     touch();
 }
 
@@ -201,6 +202,7 @@ void LibraryWindow::Impl::stop() {
     mic_preview.reset();
     KillTimer(hwnd, kLevelTimer);
     KillTimer(hwnd, kSlowTimer);
+    KillTimer(hwnd, kSettledTimer);
     listening = false;
     changed(2);
     player.close();
@@ -424,6 +426,12 @@ LRESULT LibraryWindow::Impl::on_message(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_TIMER:
             if (wp == kFileTimer) run_jobs();
+            if (wp == kSettledTimer) {
+                // Starting up took much more than showing the window does.
+                KillTimer(hwnd, kSettledTimer);
+                canvas.trim();
+                changed(3);
+            }
             if (wp == kLevelTimer) {
                 {
                     std::lock_guard<std::mutex> lock(level_mutex);

@@ -51,6 +51,8 @@ public:
 
     bool create(HWND window);
     void destroy();
+    // Hands back card memory that was only needed for a moment.
+    void trim();
     bool ready() const { return context_ != nullptr; }
     ID3D11Device* device() const { return d3d_.Get(); }
     float scale() const { return scale_; }
