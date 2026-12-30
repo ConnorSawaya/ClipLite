@@ -513,7 +513,7 @@ void LibraryWindow::Impl::draw_settings() {
         add(std::move(i));
         switch_row(L"s-startup", L"Start with Windows", L"", &draft.startup);
         switch_row(L"s-notify", L"Notifications", L"", &draft.notify);
-        switch_row(L"s-update", L"Update automatically", L"From GitHub, while you are away",
+        switch_row(L"s-update", L"Update automatically", L"From GitHub, never during a game",
                    &draft.update);
         end_box();
         begin_box();

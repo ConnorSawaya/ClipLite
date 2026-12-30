@@ -18,7 +18,7 @@ The command at the top of this page downloads the [latest release](https://githu
 
 ### Updates
 
-ClipLite keeps itself up to date. It looks at this repository's latest release a minute after it starts and then every six hours, checks the download against the release's SHA-256 checksum, and swaps itself for the new version while no game runs, its window is closed and you have been away for two minutes. Your settings and clips stay. If the new version does not start, the old one is put back.
+ClipLite keeps itself up to date. It looks at this repository's latest release a minute after it starts and then every hour, checks the download against the release's SHA-256 checksum, and swaps itself for the new version as soon as you are not in a game and have not touched the mouse or keyboard for 15 seconds (five minutes while its window is open, which it then opens again). A download that is still waiting is installed the next time ClipLite starts. Your settings and clips stay. If the new version does not start, the old one is put back.
 
 To look at once, choose **Check for updates** from the tray icon's menu. To switch it off, use **Settings → General → Update automatically**. Version 0.1.0 cannot update itself yet: run the install command once more to get a version that can.
 

@@ -48,9 +48,6 @@ constexpr UINT ID_TRAY_OPEN_LIBRARY = 1003;
 constexpr UINT ID_TRAY_SETTINGS = 1004;
 constexpr UINT ID_TRAY_UPDATE = 1005;
 
-// Without a touch of mouse or keyboard for this long, an update disturbs nobody.
-constexpr ULONGLONG kAwayMs = 120'000;
-
 HINSTANCE g_hInst = nullptr;
 HWND g_hwnd = nullptr;
 cliplite::app::TrayIcon g_tray;
@@ -330,11 +327,14 @@ void watch_updates() {
         if (news != News::kReady) g_update_asked = false;
     }
     if (!g_updater.ready() || playing) return;
-    const bool away = g_settings.general.auto_update && !(g_library && g_library->visible()) &&
-                      (cliplite::app::idle_ms() >= kAwayMs || !g_instance.empty());
-    if (!away && !g_update_asked) return;
+    const bool library_open = g_library && g_library->visible();
+    // Tests don't wait for the user to pause.
+    const ULONGLONG idle = g_instance.empty() ? cliplite::app::idle_ms() : MAXULONGLONG;
+    const bool quiet = g_settings.general.auto_update &&
+                       cliplite::app::quiet_moment(playing, library_open, idle);
+    if (!quiet && !g_update_asked) return;
     g_update_asked = false;
-    if (g_updater.install()) DestroyWindow(g_hwnd);
+    if (g_updater.install(library_open)) DestroyWindow(g_hwnd);
 }
 
 void show_tray_menu(HWND hwnd) {
@@ -545,7 +545,8 @@ int run_normal(WPARAM command, DWORD updated_from) {
     CL_INFO("App", "version " CLIPLITE_VERSION);
     g_updater.start(g_instance.empty() ? L"" : L" --test-instance");
     // Nothing is being recorded yet: the best moment for one that was left over.
-    if (g_updater.ready() && g_settings.general.auto_update && g_updater.install()) return 0;
+    if (g_updater.ready() && g_settings.general.auto_update && g_updater.install(command == kCommandOpen))
+        return 0;
 
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(hr) || !create_hidden_window()) {

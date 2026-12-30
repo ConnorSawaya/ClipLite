@@ -22,7 +22,7 @@ using util::wide_to_utf8;
 
 constexpr wchar_t kReleases[] = L"https://github.com/ConnorSawaya/ClipLite/releases";
 constexpr ULONGLONG kFirstCheckMs = 60'000;
-constexpr ULONGLONG kCheckMs = 6 * 3600'000;
+constexpr ULONGLONG kCheckMs = 3600'000;
 constexpr ULONGLONG kRetryMs = 30 * 60'000;
 constexpr size_t kMostBytes = 64 * 1024 * 1024;
 constexpr int kReady = 0, kNothingNewer = 3, kFailed = 4;
@@ -251,7 +251,7 @@ Updater::News Updater::poll() {
     return code == kReady ? News::kReady : code == kNothingNewer ? News::kUpToDate : News::kFailed;
 }
 
-bool Updater::install() {
+bool Updater::install(bool open_library) {
     ready_ = false;  // whatever happens, not again and again
     const std::wstring exe = own_path();
     const std::wstring fresh = beside(L"new.exe");
@@ -276,7 +276,8 @@ bool Updater::install() {
     DeleteFileW(old.c_str());
     if (!MoveFileExW(exe.c_str(), old.c_str(), 0)) return give_up("the program can't be renamed");
     if (MoveFileExW(fresh.c_str(), exe.c_str(), 0)) {
-        const HANDLE next = run(exe, L"--after-update " + std::to_wstring(GetCurrentProcessId()) + extra_, 0);
+        const HANDLE next = run(exe, L"--after-update " + std::to_wstring(GetCurrentProcessId()) + extra_ +
+                                    (open_library ? L" --open" : L""), 0);
         if (next) {
             CloseHandle(next);
             CL_INFO("Update", "installed, handing over to the new version");

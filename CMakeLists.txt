@@ -1,5 +1,5 @@
 ﻿cmake_minimum_required(VERSION 3.21)
-project(ClipLite VERSION 0.2.1 LANGUAGES CXX)
+project(ClipLite VERSION 0.2.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -154,6 +154,7 @@ if(CLIPLITE_BUILD_TESTS)
         tests/test_string.cpp
         tests/test_hotkeys.cpp
         tests/test_version.cpp
+        tests/test_updater.cpp
         tests/test_timeline.cpp
         tests/test_stem_mixer.cpp
         tests/test_stem_writer.cpp

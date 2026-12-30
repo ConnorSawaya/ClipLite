@@ -6,6 +6,13 @@
 
 namespace cliplite::app {
 
+// May an update be installed now? It restarts ClipLite, which takes a moment and
+// empties the replay buffer: never during a game, otherwise after a short pause of
+// mouse and keyboard. An open library is closed and opened again, so that waits longer.
+constexpr bool quiet_moment(bool playing, bool library_open, ULONGLONG idle_ms) {
+    return !playing && idle_ms >= (library_open ? 5 * 60'000u : 15'000u);
+}
+
 // Keeps ClipLite.exe up to date from its GitHub releases.
 //
 // Looking and downloading happen in a second, short-lived ClipLite.exe
@@ -27,8 +34,9 @@ public:
     News poll();
     // A newer version waits on the disk.
     bool ready() const { return ready_; }
-    // Swaps the programs and starts the new one; then this one has to exit.
-    bool install();
+    // Swaps the programs and starts the new one, with its library open if asked to;
+    // then this one has to exit.
+    bool install(bool open_library);
     // Time for the next look, given that nobody asked for one?
     bool due() const;
 
