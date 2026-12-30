@@ -197,7 +197,7 @@ bool ensure_library() {
     library->set_clip_request([] { save_clip(); });
     library->set_closed([] { PostMessageW(g_hwnd, WM_APP_WINDOW_CLOSED, 0, 0); });
     library->attach_settings(&g_settings, settings_path(), g_hwnd, WM_APP_SETTINGS_CHANGED);
-    if (!library->create(g_hInst, clip_dir(), data_dir())) {
+    if (!library->create(g_hInst, clip_dir())) {
         CL_ERROR("App", "library window creation failed");
         return false;
     }
@@ -375,10 +375,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             // While a new hotkey is typed, the old one must not catch the key.
             if (wp == 1) UnregisterHotKey(hwnd, HOTKEY_SAVE_CLIP);
             else if (wp == 2) apply_hotkey(), show_state();
+            // A clip starts or ends: much was needed for that moment only.
+            else if (wp == 3) g_recorder->trim_soon();
             else apply_settings();
             return 0;
         case WM_APP_WINDOW_CLOSED:
-            // Its browser is gone; so can be everything we needed for it.
+            // So can be everything that was needed for it.
             if (!g_settings.general.close_to_tray) DestroyWindow(hwnd);
             else g_recorder->trim_soon();
             return 0;
@@ -455,7 +457,7 @@ int run_library_selftest() {
     cliplite::log::init("cliplite_library_selftest.log");
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     auto lib = std::make_unique<cliplite::ui::LibraryWindow>();
-    const bool ok = lib->create(g_hInst, clip_dir(), data_dir());
+    const bool ok = lib->create(g_hInst, clip_dir());
     if (ok) {
         lib->scan_now();
         CL_INFO("Selftest", "library window created, clips=" + std::to_string(lib->clip_count()));

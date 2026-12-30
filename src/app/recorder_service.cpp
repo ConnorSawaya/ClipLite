@@ -116,7 +116,9 @@ void RecorderService::set_game_name(const std::string& name) {
 void RecorderService::trim_soon() {
     if (!active()) return trim_memory();
     std::lock_guard<std::mutex> lock(mutex_);
-    trim_at_ = GetTickCount64() + 2000;
+    // Not later than already planned, or someone who is busy would never see it.
+    const ULONGLONG at = GetTickCount64() + 2000;
+    if (trim_at_ == 0 || at < trim_at_) trim_at_ = at;
 }
 
 RecorderStatus RecorderService::status() const {

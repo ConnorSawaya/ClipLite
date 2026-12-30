@@ -24,10 +24,9 @@ struct StatusView {
     bool operator==(const StatusView&) const = default;
 };
 
-// The library and settings window. Its page is static HTML/CSS/JS under
-// assets/web, shown by WebView2 and talking to this class with JSON messages.
-// The browser exists only while the window is open: closing the window hides it
-// and gives all that memory back, while the recorder keeps running.
+// The library and settings window, drawn with Direct2D. What it needs for drawing
+// exists only while it is open: closing it hides it and gives all that memory
+// back, while the recorder keeps running.
 // Everything here belongs to the thread that created the window.
 class LibraryWindow {
 public:
@@ -36,13 +35,13 @@ public:
     LibraryWindow(const LibraryWindow&) = delete;
     LibraryWindow& operator=(const LibraryWindow&) = delete;
 
-    bool create(HINSTANCE instance, const std::wstring& clip_dir, const std::wstring& data_dir);
+    bool create(HINSTANCE instance, const std::wstring& clip_dir);
     void show();
     void open_settings_ui();
 
     // "Clip Now" was pressed.
     void set_clip_request(std::function<void()> fn);
-    // The user closed the window and the browser is gone.
+    // The user closed the window and its memory has been given back.
     void set_closed(std::function<void()> fn);
     // `notify_msg` is posted when the user has changed something: wParam 0 = the
     // settings, 1 = a new hotkey is being typed (let go of the old one), 2 = done.
@@ -55,7 +54,7 @@ public:
     // The game in front, so that the settings can offer it before its first clip.
     void notify_detected_game(const std::string& exe);
 
-    // For the self-test: lists the clips without the page.
+    // For the self-test: lists the clips without drawing.
     void scan_now();
     std::size_t clip_count() const;
 

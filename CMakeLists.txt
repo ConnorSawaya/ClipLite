@@ -92,7 +92,15 @@ add_executable(cliplite_app WIN32
     src/app/tray.cpp
     src/app/startup.cpp
     src/app/recorder_service.cpp
-    src/ui/webview_window.cpp
+    src/ui/window.cpp
+    src/ui/window_input.cpp
+    src/ui/window_library.cpp
+    src/ui/window_parts.cpp
+    src/ui/window_settings.cpp
+    src/ui/accessibility.cpp
+    src/ui/canvas.cpp
+    src/ui/clip_files.cpp
+    src/ui/clip_player.cpp
     assets/cliplite.rc
 )
 set_source_files_properties(assets/cliplite.rc PROPERTIES
@@ -101,10 +109,9 @@ set_source_files_properties(assets/cliplite.rc PROPERTIES
 set_target_properties(cliplite_app PROPERTIES OUTPUT_NAME "ClipLite")
 target_include_directories(cliplite_app PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2
 )
 target_link_libraries(cliplite_app PRIVATE cliplite_core cliplite_media shell32 ole32 comctl32 dwmapi advapi32 uxtheme
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/x64/WebView2LoaderStatic.lib)
+    d2d1 dwrite dxguid windowscodecs uiautomationcore imm32)
 target_compile_definitions(cliplite_app PRIVATE UNICODE _UNICODE)
 if(MSVC)
     target_compile_options(cliplite_app PRIVATE /W4 /permissive- /EHsc)
@@ -113,13 +120,6 @@ if(MSVC)
 else()
     target_compile_options(cliplite_app PRIVATE -Wall -Wextra)
 endif()
-
-# Ship the web UI next to the exe for dev runs and installs.
-add_custom_command(TARGET cliplite_app POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_CURRENT_SOURCE_DIR}/assets/web $<TARGET_FILE_DIR:cliplite_app>/web
-)
-install(DIRECTORY assets/web/ DESTINATION web)
 
 # A per-user install places the executable in a stable location and creates a
 # Start Menu shortcut so Windows Search can discover ClipLite like a normal app.
