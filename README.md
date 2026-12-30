@@ -12,7 +12,13 @@ Open PowerShell and run:
 irm https://raw.githubusercontent.com/ConnorSawaya/ClipLite/master/install.ps1 | iex
 ```
 
-It downloads the [latest release](https://github.com/ConnorSawaya/ClipLite/releases/latest), adds ClipLite to the Start Menu and starts it. No administrator rights are needed. ClipLite records while a game runs; press `F8` to save a clip. To record at any time, turn on **Settings → Capture → Record all the time**. Run the same command again to update: your settings and clips stay.
+It downloads the [latest release](https://github.com/ConnorSawaya/ClipLite/releases/latest), adds ClipLite to the Start Menu and starts it. No administrator rights are needed. ClipLite records while a game runs; press `F8` to save a clip. To record at any time, turn on **Settings → Capture → Record all the time**.
+
+### Updates
+
+ClipLite keeps itself up to date. It looks at this repository's latest release a minute after it starts and then every six hours, checks the download against the release's SHA-256 checksum, and swaps itself for the new version while no game runs, its window is closed and you have been away for two minutes. Your settings and clips stay. If the new version does not start, the old one is put back.
+
+To look at once, choose **Check for updates** from the tray icon's menu. To switch it off, use **Settings → General → Update automatically**. Version 0.1.0 cannot update itself yet: run the install command once more to get a version that can.
 
 To remove it, turn off starting with Windows in **Settings → General**, quit ClipLite from its tray icon, then delete `%LOCALAPPDATA%\Programs\ClipLite` and the Start Menu shortcut.
 
@@ -25,7 +31,7 @@ To remove it, turn off starting with Windows in **Settings → General**, quit C
 - **Library** — search, filter, sort, and play saved clips; rename, copy, reveal, or delete files.
 - **Desktop interface** — a compact command bar with Capture, Library, and Settings workspaces.
 - **Keeps itself running** — recording resumes by itself after a locked screen, sleep, a graphics driver reset, a lost sound device, or a full disk.
-- **Light in the background** — about 15 MB of RAM in the tray and 40 to 50 MB with the library open. What the window needs is given back when it closes.
+- **Light in the background** — about 15 MB of RAM while it records, also with the library open once that has settled. Opening the window, scrolling and playing a clip need more for a moment (about 45 MB while a clip plays), which is given back afterwards.
 - **System integration** — tray icon, global hotkey, startup toggle, notifications, single-instance guard.
 
 ## Requirements
@@ -112,7 +118,7 @@ See `DESIGN.md` for the visual system. The earlier browser window (`assets/web/`
 
 ## Privacy
 
-All capture and rendering happens locally on your machine. ClipLite does not upload clips to a cloud service. Clips are regular MP4 files on disk; delete them from the library or Explorer like any other file.
+All capture and rendering happens locally on your machine. ClipLite does not upload clips to a cloud service. The only thing it uses the internet for is asking GitHub for a new version, which can be switched off. Clips are regular MP4 files on disk; delete them from the library or Explorer like any other file.
 
 ## Troubleshooting
 
