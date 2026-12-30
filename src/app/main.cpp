@@ -12,16 +12,18 @@
 #include "cliplite/app/recorder_service.h"
 #include "cliplite/app/startup.h"
 #include "cliplite/app/tray.h"
+#include "cliplite/app/updater.h"
 #include "cliplite/config.h"
 #include "cliplite/detection/capture_selector.h"
 #include "cliplite/detection/game_detector.h"
 #include "cliplite/hotkeys.h"
 #include "cliplite/log.h"
 #include "cliplite/ui/library_window.h"
+#include "cliplite/util/version.h"
 #include "cliplite/util/win_utf8.h"
+#include "version.h"
 
 namespace {
-#include "version.h"
 
 using cliplite::app::RecorderEvent;
 using cliplite::app::RecorderState;
@@ -44,6 +46,10 @@ constexpr UINT ID_TRAY_EXIT = 1002;
 constexpr UINT ID_TRAY_SAVE_CLIP = 1001;
 constexpr UINT ID_TRAY_OPEN_LIBRARY = 1003;
 constexpr UINT ID_TRAY_SETTINGS = 1004;
+constexpr UINT ID_TRAY_UPDATE = 1005;
+
+// Without a touch of mouse or keyboard for this long, an update disturbs nobody.
+constexpr ULONGLONG kAwayMs = 120'000;
 
 HINSTANCE g_hInst = nullptr;
 HWND g_hwnd = nullptr;
@@ -61,6 +67,8 @@ std::string g_current_exe;
 std::unique_ptr<cliplite::ui::LibraryWindow> g_library;
 cliplite::Settings g_settings;
 std::string g_hotkey_problem;
+cliplite::app::Updater g_updater;
+bool g_update_asked = false;  // from the tray menu, so the answer is awaited
 
 void console_write(const wchar_t* s) {
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -305,6 +313,30 @@ void watch_games() {
     }
 }
 
+// Once a second. An update restarts ClipLite and so empties the replay buffer; it
+// waits until no game runs, the window is closed and the user is away.
+void watch_updates() {
+    using News = cliplite::app::Updater::News;
+    if (g_settings.general.auto_update && g_updater.due()) g_updater.check();
+    const News news = g_updater.poll();
+    const bool playing = !g_current_game.empty();
+    if (g_update_asked && news != News::kNone) {
+        if (news == News::kUpToDate)
+            g_tray.notify(L"ClipLite is up to date", L"You have version " CLIPLITE_VERSION L".");
+        else if (news == News::kFailed)
+            g_tray.notify(L"Could not look for updates", L"Check your internet connection.");
+        else if (playing)
+            g_tray.notify(L"An update is ready", L"It is installed when you have finished playing.");
+        if (news != News::kReady) g_update_asked = false;
+    }
+    if (!g_updater.ready() || playing) return;
+    const bool away = g_settings.general.auto_update && !(g_library && g_library->visible()) &&
+                      (cliplite::app::idle_ms() >= kAwayMs || !g_instance.empty());
+    if (!away && !g_update_asked) return;
+    g_update_asked = false;
+    if (g_updater.install()) DestroyWindow(g_hwnd);
+}
+
 void show_tray_menu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -317,6 +349,7 @@ void show_tray_menu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING | (recording ? 0 : MF_GRAYED), ID_TRAY_SAVE_CLIP, save.c_str());
     AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LIBRARY, L"Open library");
     AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, L"Settings");
+    AppendMenuW(menu, MF_STRING, ID_TRAY_UPDATE, L"Check for updates");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit");
     SetMenuDefaultItem(menu, ID_TRAY_OPEN_LIBRARY, FALSE);
@@ -352,6 +385,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case ID_TRAY_SETTINGS:
                     open_settings();
                     break;
+                case ID_TRAY_UPDATE:
+                    g_update_asked = true;
+                    if (!g_updater.ready()) g_updater.check();
+                    break;
                 case ID_TRAY_EXIT:
                     DestroyWindow(hwnd);
                     break;
@@ -386,7 +423,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else g_recorder->trim_soon();
             return 0;
         case WM_TIMER:
-            if (wp == kTimer) watch_games();
+            if (wp == kTimer) {
+                watch_games();
+                watch_updates();  // may end the program
+            }
             return 0;
         case WM_ENDSESSION:
             // Windows ends the process right after this; finish a clip in progress.
@@ -471,7 +511,14 @@ int run_library_selftest() {
     return ok ? 0 : 1;
 }
 
-int run_normal(WPARAM command) {
+int run_normal(WPARAM command, DWORD updated_from) {
+    if (updated_from != 0) {
+        // The version before this one is still writing its last clip.
+        if (const HANDLE before = OpenProcess(SYNCHRONIZE, FALSE, updated_from)) {
+            WaitForSingleObject(before, 30'000);
+            CloseHandle(before);
+        }
+    }
     // One ClipLite at a time: a second start hands its wish to the first.
     const HANDLE single_instance = CreateMutexW(
         nullptr, TRUE, (L"Local\\ClipLiteSingleInstance" + g_instance).c_str());
@@ -495,6 +542,10 @@ int run_normal(WPARAM command) {
     cliplite::log::init(wide_to_utf8(data_dir() + L"\\logs\\cliplite.log"));
     g_settings = cliplite::Settings::defaults();
     if (g_settings.load(settings_path())) CL_INFO("App", "settings loaded");
+    CL_INFO("App", "version " CLIPLITE_VERSION);
+    g_updater.start(g_instance.empty() ? L"" : L" --test-instance");
+    // Nothing is being recorded yet: the best moment for one that was left over.
+    if (g_updater.ready() && g_settings.general.auto_update && g_updater.install()) return 0;
 
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(hr) || !create_hidden_window()) {
@@ -511,6 +562,7 @@ int run_normal(WPARAM command) {
     SetTimer(g_hwnd, kTimer, 1000, nullptr);
     show_state();
     if (command == kCommandOpen) open_library();
+    if (updated_from != 0) notify_user(L"ClipLite was updated", L"This is version " CLIPLITE_VERSION L".");
     CL_INFO("App", "ClipLite running in tray");
 
     MSG msg{};
@@ -530,9 +582,10 @@ int run_normal(WPARAM command) {
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_hInst = hInstance;
     WPARAM command = 0;
+    DWORD updated_from = 0;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    enum class Mode { kNormal, kSelftest, kLibrarySelftest, kVersion } mode = Mode::kNormal;
+    enum class Mode { kNormal, kSelftest, kLibrarySelftest, kVersion, kFetchUpdate } mode = Mode::kNormal;
     for (int i = 1; argv && i < argc; ++i) {
         const auto is = [&](const wchar_t* name) { return _wcsicmp(argv[i], name) == 0; };
         if (is(L"--selftest")) mode = Mode::kSelftest;
@@ -542,6 +595,13 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
         else if (is(L"--clip")) command = kCommandClip;
         else if (is(L"--exit")) command = kCommandExit;
         else if (is(L"--test-instance")) g_instance = L"Test";
+        else if (is(L"--fetch-update")) mode = Mode::kFetchUpdate;
+        else if (is(L"--after-update") && i + 1 < argc) updated_from = wcstoul(argv[++i], nullptr, 10);
+        else if (is(L"--newer-than") && i + 1 < argc) {
+            // Asked by an older version before it lets this one take its place.
+            const auto other = cliplite::util::parse_version(wide_to_utf8(argv[i + 1]));
+            return other && *cliplite::util::parse_version(CLIPLITE_VERSION) > *other ? 0 : 1;
+        }
     }
     if (argv) LocalFree(argv);
 
@@ -554,8 +614,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             AttachConsole(ATTACH_PARENT_PROCESS);
             console_write(L"ClipLite " CLIPLITE_VERSION L"\n");
             return 0;
+        case Mode::kFetchUpdate:
+            cliplite::log::init(wide_to_utf8(data_dir() + L"\\logs\\update.log"));
+            return cliplite::app::fetch_update(!g_instance.empty());
         case Mode::kNormal:
             break;
     }
-    return run_normal(command);
+    return run_normal(command, updated_from);
 }

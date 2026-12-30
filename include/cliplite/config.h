@@ -43,7 +43,7 @@ struct GeneralSettings {
     bool minimize_to_tray = true;
     bool close_to_tray = true;
     bool notifications = true;
-    bool auto_update = false;
+    bool auto_update = true;
     bool auto_capture = true;
     bool capture_desktop_idle = false;   // keep recording when no game runs (RAM cost)
     int game_focus_timeout_sec = 30;

@@ -1,5 +1,5 @@
 ﻿cmake_minimum_required(VERSION 3.21)
-project(ClipLite VERSION 0.1.0 LANGUAGES CXX)
+project(ClipLite VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -97,6 +97,7 @@ add_executable(cliplite_app WIN32
     src/app/main.cpp
     src/app/tray.cpp
     src/app/startup.cpp
+    src/app/updater.cpp
     src/app/recorder_service.cpp
     src/ui/window.cpp
     src/ui/window_input.cpp
@@ -118,12 +119,15 @@ target_include_directories(cliplite_app PRIVATE
     ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 target_link_libraries(cliplite_app PRIVATE cliplite_core cliplite_media shell32 ole32 comctl32 dwmapi advapi32 uxtheme
-    d2d1 dwrite dxguid windowscodecs uiautomationcore imm32)
+    d2d1 dwrite dxguid windowscodecs uiautomationcore imm32 winhttp bcrypt)
 target_compile_definitions(cliplite_app PRIVATE UNICODE _UNICODE)
 if(MSVC)
     target_compile_options(cliplite_app PRIVATE /W4 /permissive- /EHsc)
     # Our .rc embeds the manifest; disable the linker's auto-generated one.
     target_link_options(cliplite_app PRIVATE "/MANIFEST:NO")
+    # Only the short-lived process that looks for updates needs these.
+    target_link_libraries(cliplite_app PRIVATE delayimp)
+    target_link_options(cliplite_app PRIVATE /DELAYLOAD:winhttp.dll /DELAYLOAD:bcrypt.dll)
 else()
     target_compile_options(cliplite_app PRIVATE -Wall -Wextra)
 endif()

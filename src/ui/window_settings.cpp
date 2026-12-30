@@ -66,6 +66,7 @@ void LibraryWindow::Impl::load_draft() {
     draft.mic_volume = s.audio.mic_volume;
     draft.startup = s.general.start_with_windows;
     draft.notify = s.general.notifications;
+    draft.update = s.general.auto_update;
     draft.idle = s.general.capture_desktop_idle;
     draft.games_on = s.general.auto_capture;
     draft.hotkey = utf8_to_wide(s.hotkeys.save_clip);
@@ -116,6 +117,7 @@ void LibraryWindow::Impl::save_settings() {
     s.audio.mic_enabled = draft.mic;
     s.general.start_with_windows = draft.startup;
     s.general.notifications = draft.notify;
+    s.general.auto_update = draft.update;
     s.general.capture_desktop_idle = draft.idle;
     s.general.auto_capture = draft.games_on;
     s.general.quality_preset = draft.quality == kCustom ? "custom" : kPresets[draft.quality].name;
@@ -511,6 +513,8 @@ void LibraryWindow::Impl::draw_settings() {
         add(std::move(i));
         switch_row(L"s-startup", L"Start with Windows", L"", &draft.startup);
         switch_row(L"s-notify", L"Notifications", L"", &draft.notify);
+        switch_row(L"s-update", L"Update automatically", L"From GitHub, while you are away",
+                   &draft.update);
         end_box();
         begin_box();
         button(L"open-folder", L"Open folder",

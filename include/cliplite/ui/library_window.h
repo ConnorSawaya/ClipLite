@@ -48,6 +48,8 @@ public:
     void attach_settings(cliplite::Settings* settings, const std::string& path, HWND notify_hwnd,
                          UINT notify_msg);
 
+    bool visible() const;
+
     void push_status(const StatusView& status);
     void clip_saved(const std::wstring& path);
     void toast(const std::wstring& text);

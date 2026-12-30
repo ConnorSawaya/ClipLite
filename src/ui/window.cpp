@@ -522,6 +522,8 @@ void LibraryWindow::open_settings_ui() {
     impl_->open_settings();
 }
 
+bool LibraryWindow::visible() const { return impl_->open; }
+
 void LibraryWindow::set_clip_request(std::function<void()> fn) {
     impl_->clip_request = std::move(fn);
 }

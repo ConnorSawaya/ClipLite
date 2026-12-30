@@ -180,7 +180,7 @@ struct LibraryWindow::Impl : AccessHost {
     struct Draft {
         int quality = 1;
         int resolution = 1080;
-        bool desktop = true, mic = false, startup = false, notify = true, idle = false,
+        bool desktop = true, mic = false, startup = false, notify = true, update = true, idle = false,
              games_on = true;
         int desktop_volume = 100, mic_volume = 80;
         std::wstring hotkey;

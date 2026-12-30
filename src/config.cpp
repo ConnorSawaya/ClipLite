@@ -175,7 +175,8 @@ bool Settings::load(const std::string& path) {
     general.minimize_to_tray = ini.get_bool("general", "minimize_to_tray", general.minimize_to_tray);
     general.close_to_tray = ini.get_bool("general", "close_to_tray", general.close_to_tray);
     general.notifications = ini.get_bool("general", "notifications", general.notifications);
-    general.auto_update = ini.get_bool("general", "auto_update", general.auto_update);
+    // ("auto_update" was written before there were updates, always as 0.)
+    general.auto_update = ini.get_bool("general", "update_automatically", general.auto_update);
     general.auto_capture = ini.get_bool("general", "auto_capture", general.auto_capture);
     general.capture_desktop_idle =
         ini.get_bool("general", "capture_desktop_idle", general.capture_desktop_idle);
@@ -237,7 +238,7 @@ bool Settings::save(const std::string& path) const {
     ini.set("general", "minimize_to_tray", general.minimize_to_tray ? "1" : "0");
     ini.set("general", "close_to_tray", general.close_to_tray ? "1" : "0");
     ini.set("general", "notifications", general.notifications ? "1" : "0");
-    ini.set("general", "auto_update", general.auto_update ? "1" : "0");
+    ini.set("general", "update_automatically", general.auto_update ? "1" : "0");
     ini.set("general", "auto_capture", general.auto_capture ? "1" : "0");
     ini.set("general", "capture_desktop_idle", general.capture_desktop_idle ? "1" : "0");
     ini.set("general", "game_focus_timeout_sec", std::to_string(general.game_focus_timeout_sec));
