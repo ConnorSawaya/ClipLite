@@ -36,8 +36,9 @@ using util::wide_to_utf8;
 // A screen that does not change is stored ten times a second instead of at the
 // full frame rate; the picture just stays up longer.
 constexpr int64_t kStillInterval = 100 * kHnsPerMs;
-// Longest wait for a picture, so that the sound is never left lying around.
-constexpr int64_t kSoundInterval = 25 * kHnsPerMs;
+// The sound is fetched in portions of about this length, not with every picture.
+// It is also the longest wait for a picture.
+constexpr int64_t kSoundInterval = 50 * kHnsPerMs;
 // Time without a desktop picture (lock screen, admin prompt, display change) or
 // without running at all (sleep) is cut out once it gets longer than this.
 constexpr int64_t kLongestOutage = 1 * kHnsPerSecond;
@@ -275,6 +276,7 @@ struct ReplayRecorder::Impl {
     std::vector<float> mixed;
     std::vector<float> scaled;
     std::string mic_notice;
+    int64_t sound_at = 0;  // when it was last fetched
 
     void check_devices();
     void open_mic();
@@ -467,6 +469,9 @@ void ReplayRecorder::Impl::check_devices() {
 
 bool ReplayRecorder::Impl::pump_sound() {
     if (!mixer) return true;
+    const int64_t clock = clock_hns();
+    if (clock - sound_at < kSoundInterval * 4 / 5) return true;
+    sound_at = clock;
     check_devices();
     const bool paused = paused_at >= 0;
     const int64_t zero = origin;
