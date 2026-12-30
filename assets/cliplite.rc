@@ -1,11 +1,12 @@
 #include <windows.h>
 #include "resource.h"
+#include "version.h"
 
 IDI_APPICON ICON "cliplite.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION CLIPLITE_VERSION_NUMBERS
+PRODUCTVERSION CLIPLITE_VERSION_NUMBERS
 FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
 FILEFLAGS 0x1L
@@ -22,11 +23,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ClipLite"
             VALUE "FileDescription", "ClipLite - Instant replay clipper"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", CLIPLITE_VERSION
             VALUE "InternalName", "ClipLite.exe"
             VALUE "OriginalFilename", "ClipLite.exe"
             VALUE "ProductName", "ClipLite"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", CLIPLITE_VERSION
         END
     END
     BLOCK "VarFileInfo"

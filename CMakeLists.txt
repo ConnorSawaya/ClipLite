@@ -90,6 +90,8 @@ else()
     target_compile_options(cliplite_media PRIVATE -Wall -Wextra)
 endif()
 
+configure_file(src/app/version.h.in generated/version.h @ONLY)
+
 # Native Win32 application: hidden message window, system tray, global hotkey.
 add_executable(cliplite_app WIN32
     src/app/main.cpp
@@ -113,6 +115,7 @@ set_source_files_properties(assets/cliplite.rc PROPERTIES
 set_target_properties(cliplite_app PROPERTIES OUTPUT_NAME "ClipLite")
 target_include_directories(cliplite_app PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
 )
 target_link_libraries(cliplite_app PRIVATE cliplite_core cliplite_media shell32 ole32 comctl32 dwmapi advapi32 uxtheme
     d2d1 dwrite dxguid windowscodecs uiautomationcore imm32)
@@ -146,6 +149,7 @@ if(CLIPLITE_BUILD_TESTS)
         tests/test_config.cpp
         tests/test_string.cpp
         tests/test_hotkeys.cpp
+        tests/test_version.cpp
         tests/test_timeline.cpp
         tests/test_stem_mixer.cpp
         tests/test_stem_writer.cpp

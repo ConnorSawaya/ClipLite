@@ -21,6 +21,7 @@
 #include "cliplite/util/win_utf8.h"
 
 namespace {
+#include "version.h"
 
 using cliplite::app::RecorderEvent;
 using cliplite::app::RecorderState;
@@ -551,7 +552,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             return run_library_selftest();
         case Mode::kVersion:
             AttachConsole(ATTACH_PARENT_PROCESS);
-            console_write(L"ClipLite 0.1.0\n");
+            console_write(L"ClipLite " CLIPLITE_VERSION L"\n");
             return 0;
         case Mode::kNormal:
             break;
