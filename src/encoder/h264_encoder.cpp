@@ -12,6 +12,7 @@
 #include <wrl/implements.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -39,6 +40,8 @@ constexpr int64_t kWarmUpPictures = 2;
 constexpr uint64_t kWarmUpMs = 500;
 // Pictures go in but nothing comes out for this long: the encoder hangs.
 constexpr uint64_t kHangMs = 5000;
+// How long stop() lets the encoder finish what it has begun.
+constexpr uint64_t kFinishMs = 1000;
 
 std::string hr_hex(HRESULT hr) {
     char buf[16];
@@ -76,6 +79,7 @@ struct H264Encoder::Impl {
     int wants_input = 0;   // the encoder asked for this many pictures
     int has_output = 0;    // this many packets can be fetched
     bool stopping = false;
+    bool drained = false;  // the encoder has said that it is done
     H264Headers headers;
 
     std::atomic<bool> error{false};
@@ -113,6 +117,7 @@ struct H264Encoder::Impl {
     void close();
 
     void run();
+    void finish();
     void feed(IMFSample* picture);
     bool fetch();  // false when there is nothing to fetch
     void deliver(IMFSample* sample);
@@ -290,7 +295,33 @@ void H264Encoder::Impl::run() {
             }
         }
     }
+    finish();
     CoUninitialize();
+}
+
+// Nvidia's encoder works on threads of Windows' and crashes the program when it is
+// taken apart while one of them is busy. So it is told that nothing more will come,
+// and its last packets are fetched, until it says that it is done.
+void H264Encoder::Impl::finish() {
+    if (!events || error) return;
+    if (FAILED(transform->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)) ||
+        FAILED(transform->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))) {
+        return;
+    }
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(kFinishMs);
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!wake.wait_until(lock, until,
+                                 [&] { return error || drained || has_output > 0; })) {
+                CL_WARN("Encoder", "the encoder did not finish in time");
+                return;
+            }
+            if (error || has_output == 0) return;
+            --has_output;
+        }
+        fetch();
+    }
 }
 
 void H264Encoder::Impl::feed(IMFSample* picture) {
@@ -465,9 +496,9 @@ bool H264Encoder::start(ID3D11Device* device, const H264Config& cfg, Sink sink) 
                 if (!self) return false;
                 {
                     std::lock_guard<std::mutex> lock(self->mutex);
-                    if (self->stopping) return false;
                     if (type == METransformNeedInput) ++self->wants_input;
                     if (type == METransformHaveOutput) ++self->has_output;
+                    if (type == METransformDrainComplete) self->drained = true;
                 }
                 if (type == MEError) self->fail("the encoder", E_FAIL);
                 self->wake.notify_all();

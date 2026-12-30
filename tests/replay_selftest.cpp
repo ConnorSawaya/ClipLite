@@ -3,6 +3,7 @@
 // makes no sound.
 //
 //   cliplite_replay_test                          the test
+//   cliplite_replay_test --encoder-stops <n>      only stops the encoder n times
 //   cliplite_replay_test --soak <s> <replay_s>    records for <s> seconds and prints
 //                                                 what that costs; keeps one clip
 
@@ -202,6 +203,35 @@ void check_sound_position(const std::wstring& dir) {
     if (!GetEnvironmentVariableW(L"CLIPLITE_KEEP_REPLAY_TEST", nullptr, 0)) DeleteFileW(path.c_str());
 }
 
+// Stops the encoder again and again while pictures are still inside it. Nvidia's
+// encoder crashed the program now and then when it was not allowed to finish.
+void check_encoder_stops(int times) {
+    using namespace cliplite;
+    capture::DxgiDesktopDuplication screen;
+    if (!screen.start(0)) return check(false, "screen for the encoder");
+    int started = 0;
+    for (int i = 0; i < times; ++i) {
+        encoder::H264Encoder video;
+        encoder::H264Config cfg;
+        cfg.width = 1920;
+        cfg.height = 1080;
+        started += video.start(screen.device(), cfg, [](const std::vector<uint8_t>&, int64_t, bool) {});
+        for (int64_t slot = 0; slot < 6 + i % 5; ++slot) {
+            ID3D11Texture2D* texture = nullptr;
+            uint32_t slice = 0;
+            Microsoft::WRL::ComPtr<IMFSample> picture;
+            for (int k = 0; k < 300 && !picture; ++k) {
+                picture = video.new_picture(&texture, &slice);
+                if (!picture) Sleep(1);
+            }
+            if (picture) video.submit(picture.Get(), slot * 166667, slot == 0);
+        }
+        video.stop();
+    }
+    check(started == times, "the encoder stops cleanly in the middle of its work, " +
+                                std::to_string(times) + " times");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -219,6 +249,11 @@ int main(int argc, char** argv) {
 
     if (argc >= 4 && std::strcmp(argv[1], "--soak") == 0)
         return soak(cfg, std::atoi(argv[2]), std::atoi(argv[3]));
+
+    if (argc >= 3 && std::strcmp(argv[1], "--encoder-stops") == 0) {
+        check_encoder_stops(std::atoi(argv[2]));
+        return g_failures;
+    }
 
     std::printf("graphics card encoder, desktop sound and a microphone that is gone\n");
     {
@@ -277,6 +312,8 @@ int main(int argc, char** argv) {
 
     std::printf("sound and picture belong together\n");
     check_sound_position(dir);
+
+    check_encoder_stops(20);
 
     std::printf("things that cannot work\n");
     {
