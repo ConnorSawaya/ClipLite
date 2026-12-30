@@ -22,6 +22,9 @@ add_library(cliplite_core STATIC
     src/util/string.cpp
     src/hotkeys.cpp
     src/replay/ring_buffer.cpp
+    src/replay/clip_layout.cpp
+    src/encoder/h264_bitstream.cpp
+    src/audio/timeline_mixer.cpp
     src/library/timeline.cpp
     src/audio/stem_mixer.cpp
     src/audio/stem_writer.cpp
@@ -47,6 +50,10 @@ add_library(cliplite_media STATIC
     src/encoder/media_foundation.cpp
     src/audio/wasapi_loopback.cpp
     src/audio/wasapi_mic.cpp
+    src/encoder/h264_encoder.cpp
+    src/encoder/aac_encoder.cpp
+    src/graphics/nv12_converter.cpp
+    src/replay/packet_ring.cpp
     src/audio/pcm_decode.cpp
     src/audio/session_monitor.cpp
     src/audio/process_loopback.cpp
@@ -131,6 +138,10 @@ if(CLIPLITE_BUILD_TESTS)
     add_executable(cliplite_tests
         tests/test_main.cpp
         tests/test_ring_buffer.cpp
+        tests/test_clip_layout.cpp
+        tests/test_frame_pacer.cpp
+        tests/test_h264_bitstream.cpp
+        tests/test_timeline_mixer.cpp
         tests/test_config.cpp
         tests/test_string.cpp
         tests/test_hotkeys.cpp
