@@ -25,6 +25,9 @@ struct Item {
     bool on = false;
     bool menu = false;  // belongs to the open menu
     double number = 0, low = 0, high = 0, step = 1;  // slider
+    bool smooth = false;  // dragging it is not held to whole steps
+    float pad = 0;        // from the ends of the rect to where the knob can go
+    float reach = 0;      // can be grabbed this far left and right of the rect as well
     std::function<void()> click;
     std::function<void(double)> slide;
     std::function<void(int)> move;  // arrow keys on a combo or number field: -1, +1

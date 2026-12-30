@@ -710,7 +710,8 @@ void LibraryWindow::Impl::draw_controls(const Rect& picture) {
                show_controls();
            },
            true, false);
-    items.back().step = 5;
+    items.back().step = 5;  // for the arrow keys
+    items.back().smooth = true;
     items.back().value = clock_text(at) + L" of " + clock_text(length);
     icon_button(L"pv-play", player.playing() ? L"Pause" : L"Play",
                 player.playing() ? kPause : kPlay, {r.x + 12, y - 16, 32, 32}, [this] {
@@ -724,7 +725,7 @@ void LibraryWindow::Impl::draw_controls(const Rect& picture) {
                     player.set_volume(volume, muted);
                     show_controls();
                 });
-    slider(L"pv-volume", L"Volume", {r.x + 84, y - 9, 80, 18}, muted ? 0 : volume, 0, 1, 0,
+    slider(L"pv-volume", L"Volume", {r.x + 84, y - 16, 110, 32}, muted ? 0 : volume, 0, 1, 0,
            [this](double to) {
                volume = to;
                muted = false;
@@ -733,7 +734,9 @@ void LibraryWindow::Impl::draw_controls(const Rect& picture) {
            },
            true, false);
     items.back().step = .05;
-    label(L"pv-time", clock_text(at) + L" / " + clock_text(length), {r.x + 178, y - 11, 160, 22},
+    items.back().smooth = true;
+    items.back().reach = 4;
+    label(L"pv-time", clock_text(at) + L" / " + clock_text(length), {r.x + 208, y - 11, 160, 22},
           {13, 400, c.text});
     icon_button(L"pv-full", full_screen ? L"Leave full screen" : L"Full screen",
                 full_screen ? kSmall : kFull, {r.right() - 44, y - 16, 32, 32},

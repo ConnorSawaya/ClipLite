@@ -151,6 +151,7 @@ void LibraryWindow::Impl::slider(const std::wstring& id, const std::wstring& nam
     i.low = low;
     i.high = high;
     i.step = step;
+    i.pad = pad;
     i.slide = std::move(set);
     add(std::move(i));
 }

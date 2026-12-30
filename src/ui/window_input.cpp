@@ -28,7 +28,8 @@ const Item* LibraryWindow::Impl::item(const std::wstring& id) const {
 
 const Item* LibraryWindow::Impl::hit(float x, float y) const {
     for (auto i = items.rbegin(); i != items.rend(); ++i) {
-        if (i->role == Role::kText || !i->rect.contains(x, y) || !i->visible.contains(x, y))
+        const Rect area{i->rect.x - i->reach, i->rect.y, i->rect.w + 2 * i->reach, i->rect.h};
+        if (i->role == Role::kText || !area.contains(x, y) || !i->visible.contains(x, y))
             continue;
         if (!menu.owner.empty() && !i->menu) return nullptr;
         return &*i;
@@ -75,11 +76,11 @@ float LibraryWindow::Impl::field_x(const Item& i, float x) const {
 }
 
 void LibraryWindow::Impl::drag_slider(const Item& i, float x) {
-    const float pad = i.id == L"pv-seek" ? 5.f : 9.5f;
+    const float pad = i.pad;
     const double share =
         std::clamp((x - i.rect.x - pad) / std::max(i.rect.w - 2 * pad, 1.f), 0.f, 1.f);
     double value = i.low + share * (i.high - i.low);
-    if (i.step > 0) value = i.low + std::round((value - i.low) / i.step) * i.step;
+    if (i.step > 0 && !i.smooth) value = i.low + std::round((value - i.low) / i.step) * i.step;
     const auto slide = i.slide;
     if (slide) slide(std::clamp(value, i.low, i.high));
     touch();
