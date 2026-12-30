@@ -1,5 +1,7 @@
 #include "cliplite/detection/window_info.h"
 
+#include <dwmapi.h>
+
 #include <algorithm>
 #include <cctype>
 
@@ -83,6 +85,14 @@ BOOL CALLBACK collect_visible(HWND hwnd, LPARAM lp) {
     if (out->size() >= 64) return FALSE;  // bound the picker, z-order kept
     if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
     if (GetWindowTextLengthW(hwnd) <= 0) return TRUE;
+    // Suspended Store apps count as visible, and the desktop is a window too.
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (cloaked || hwnd == GetShellWindow() ||
+        (style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT))) {
+        return TRUE;
+    }
     WindowInfo info = query_window(hwnd);
     if (!info.valid || info.title.empty() || info.exe_name.empty()) return TRUE;
     if (info.pid == GetCurrentProcessId()) return TRUE;  // never capture ourselves

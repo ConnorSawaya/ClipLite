@@ -9,9 +9,12 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <vector>
 
 #include "cliplite/encoder/media_foundation.h"
@@ -33,6 +36,32 @@ inline int even_down(int v) { return v & ~1; }
 inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 inline int64_t clampi64(int64_t v, int64_t lo, int64_t hi) {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+bool nv12_frame_size(size_t stride, uint32_t height, size_t* bytes) {
+    if (!bytes || height == 0 || (height & 1u) != 0 || stride == 0 ||
+        stride > std::numeric_limits<size_t>::max() / height) {
+        return false;
+    }
+    const size_t y_bytes = stride * height;
+    const size_t uv_rows = height / 2;
+    if (stride > (std::numeric_limits<size_t>::max() - y_bytes) / uv_rows) return false;
+    *bytes = y_bytes + stride * uv_rows;
+    return true;
+}
+
+size_t audio_frames_within(int64_t duration_hns, size_t max_frames) {
+    if (duration_hns <= 0 || max_frames == 0) return 0;
+    const uint64_t limit = static_cast<uint64_t>(max_frames);
+    const uint64_t ticks = static_cast<uint64_t>(duration_hns);
+    const uint64_t whole_seconds = ticks / 10'000'000ULL;
+    const uint64_t remainder = ticks % 10'000'000ULL;
+    if (whole_seconds > limit / 48'000ULL) return max_frames;
+    uint64_t frames = whole_seconds * 48'000ULL;
+    if (frames >= limit) return max_frames;
+    const uint64_t fractional = remainder * 48'000ULL / 10'000'000ULL;
+    frames += std::min<uint64_t>(fractional, limit - frames);
+    return static_cast<size_t>(frames);
 }
 
 // Box blur on the 8-bit Y plane (separable, region-limited).
@@ -109,12 +138,21 @@ void box_blur_uv(uint8_t* plane, int stride, int cw_bytes, int ch_rows, const Ed
 bool edit_video(const std::wstring& input, const std::wstring& output, const EditOptions& opts,
                 const std::function<bool(int)>& progress) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(co) && co != RPC_E_CHANGED_MODE) {
+        CL_ERROR("Edit", "COM initialization failed (hr=" + hr_hex(co) + ")");
+        return false;
+    }
     const bool com_here = SUCCEEDED(co);
 
     Microsoft::WRL::ComPtr<IMFSourceReader> reader;
     bool ok = false;
 
     const HRESULT mf = MFStartup(MF_VERSION);
+    if (FAILED(mf)) {
+        CL_ERROR("Edit", "MFStartup failed (hr=" + hr_hex(mf) + ")");
+        if (com_here) CoUninitialize();
+        return false;
+    }
     HRESULT hr = MFCreateSourceReaderFromURL(input.c_str(), nullptr, &reader);
     if (FAILED(hr)) {
         CL_ERROR("Edit", "open input failed (hr=" + hr_hex(hr) + ")");
@@ -139,7 +177,8 @@ bool edit_video(const std::wstring& input, const std::wstring& output, const Edi
     }
     // Audio-only/corrupt files have no frame size: fail here, not later as a
     // huge allocation or negative crop coordinates.
-    if (sw == 0 || sh == 0) {
+    if (sw < 16 || sh < 16 || sw > static_cast<UINT32>(INT_MAX) ||
+        sh > static_cast<UINT32>(INT_MAX) || (sw & 1u) != 0 || (sh & 1u) != 0) {
         CL_ERROR("Edit", "source has no video stream");
         reader.Reset();
         if (SUCCEEDED(mf)) MFShutdown();
@@ -148,13 +187,22 @@ bool edit_video(const std::wstring& input, const std::wstring& output, const Edi
     }
 
     // Resolve time range.
+    if (opts.start_ms < 0 || opts.end_ms < 0) {
+        CL_ERROR("Edit", "time range cannot be negative");
+        reader.Reset();
+        MFShutdown();
+        if (com_here) CoUninitialize();
+        return false;
+    }
     int64_t dur_ms = 0;
     PROPVARIANT var;
     PropVariantInit(&var);
     if (SUCCEEDED(reader->GetPresentationAttribute(
             static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &var)) &&
         var.vt == VT_UI8) {
-        dur_ms = static_cast<int64_t>(var.uhVal.QuadPart / 10000);
+        const ULONGLONG duration_ms = var.uhVal.QuadPart / 10000;
+        if (duration_ms <= static_cast<ULONGLONG>(std::numeric_limits<int64_t>::max()))
+            dur_ms = static_cast<int64_t>(duration_ms);
     }
     PropVariantClear(&var);
     const int64_t dur_hi = dur_ms > 0 ? dur_ms : 0;
@@ -211,23 +259,45 @@ bool edit_video(const std::wstring& input, const std::wstring& output, const Edi
     // Actual decoded stride (decoders may pad rows; never assume tight).
     INT32 stride_signed = 0;
     Microsoft::WRL::ComPtr<IMFMediaType> cur_type;
-    reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur_type);
-    if (cur_type) cur_type->GetUINT32(MF_MT_DEFAULT_STRIDE, reinterpret_cast<UINT32*>(&stride_signed));
+    hr = reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur_type);
+    if (FAILED(hr) || !cur_type ||
+        FAILED(cur_type->GetUINT32(MF_MT_DEFAULT_STRIDE,
+                                   reinterpret_cast<UINT32*>(&stride_signed)))) {
+        stride_signed = static_cast<INT32>(sw);
+    }
     const size_t src_stride =
         stride_signed > 0 ? static_cast<size_t>(stride_signed) : static_cast<size_t>(sw);
+    size_t src_frame_bytes = 0;
+    if (src_stride < sw || !nv12_frame_size(src_stride, sh, &src_frame_bytes) ||
+        src_frame_bytes > std::numeric_limits<DWORD>::max()) {
+        CL_ERROR("Edit", "invalid decoded NV12 frame layout");
+        reader.Reset();
+        MFShutdown();
+        if (com_here) CoUninitialize();
+        return false;
+    }
     // Seek to start.
     PROPVARIANT pos;
     PropVariantInit(&pos);
     pos.vt = VT_I8;
     pos.hVal.QuadPart = start_hns;
-    reader->SetCurrentPosition(GUID_NULL, pos);
+    hr = reader->SetCurrentPosition(GUID_NULL, pos);
     PropVariantClear(&pos);
+    if (FAILED(hr)) {
+        CL_ERROR("Edit", "seek to trim start failed (hr=" + hr_hex(hr) + ")");
+        reader.Reset();
+        MFShutdown();
+        if (com_here) CoUninitialize();
+        return false;
+    }
 
     // Unified render: a caller-supplied stem mix replaces the compressed
     // audio passthrough (same AAC settings the recorder uses).
     const bool use_mix = opts.mix_pcm != nullptr && !opts.mix_pcm->empty();
-    const size_t mix_frames_total =
-        use_mix ? opts.mix_pcm->size() / 2 : 0;  // 48kHz stereo contract
+    const size_t mix_frames_total = use_mix
+                                       ? audio_frames_within(span_hns,
+                                                             opts.mix_pcm->size() / 2)
+                                       : 0;  // 48kHz stereo contract
     size_t mix_frame = 0;
 
     cliplite::encoder::EncoderConfig cfg;
@@ -238,8 +308,10 @@ bool edit_video(const std::wstring& input, const std::wstring& output, const Edi
     cfg.audio_enabled = use_mix;  // else audio arrives via passthrough
     const float px_ratio =
         (static_cast<float>(cw) * ch) / (static_cast<float>(sw) * sh + 1.0f);
-    cfg.video_bitrate_bps = std::max(4'000'000u,
-        static_cast<uint32_t>(14'000'000 * px_ratio));
+    cfg.video_bitrate_bps = opts.video_bitrate_bps > 0
+                                ? opts.video_bitrate_bps
+                                : std::max(4'000'000u,
+                                           static_cast<uint32_t>(14'000'000 * px_ratio));
     cliplite::encoder::MediaFoundationEncoder enc;
     cliplite::encoder::AudioPassthrough ap;
     bool enc_ok = false;
@@ -248,6 +320,7 @@ bool edit_video(const std::wstring& input, const std::wstring& output, const Edi
     } else {
         ap.input = input;
         ap.start_hns = start_hns;
+        ap.end_hns = end_hns;
         enc_ok = enc.start(output, cfg, ap);
     }
     if (!enc_ok) {
@@ -262,29 +335,42 @@ bool edit_video(const std::wstring& input, const std::wstring& output, const Edi
     const int blur_radius = std::max(6, std::min(cw, ch) / 40);
 
     int frames = 0;
+    bool render_ok = true;
     while (true) {
         DWORD flags = 0;
         LONGLONG ts = 0;
         Microsoft::WRL::ComPtr<IMFSample> sample;
         hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags, &ts,
                                 &sample);
-        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+        if (FAILED(hr)) {
+            CL_ERROR("Edit", "video read failed (hr=" + hr_hex(hr) + ")");
+            render_ok = false;
+            break;
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
         if (!sample || (flags & MF_SOURCE_READERF_STREAMTICK)) continue;
         if (ts >= end_hns) break;
         if (ts < start_hns) continue;
 
         Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
-        if (FAILED(sample->ConvertToContiguousBuffer(&buf))) break;
+        if (FAILED(sample->ConvertToContiguousBuffer(&buf))) {
+            CL_ERROR("Edit", "decoded frame buffer conversion failed");
+            render_ok = false;
+            break;
+        }
         BYTE* data = nullptr;
-        DWORD max_len = 0;
         DWORD cur_len = 0;
         HRESULT lock_hr = buf->Lock(&data, nullptr, &cur_len);
         if (FAILED(lock_hr) || !data) {
             if (SUCCEEDED(lock_hr)) buf->Unlock();
+            CL_ERROR("Edit", "decoded frame buffer lock failed");
+            render_ok = false;
             break;
         }
-        if (cur_len < static_cast<DWORD>(cw) * ch * 3 / 2) {
+        if (static_cast<size_t>(cur_len) < src_frame_bytes) {
             buf->Unlock();
+            CL_ERROR("Edit", "decoded frame buffer is truncated");
+            render_ok = false;
             break;
         }
         // Crop-copy into tight NV12.
@@ -321,15 +407,20 @@ bool edit_video(const std::wstring& input, const std::wstring& output, const Edi
                     std::min<size_t>(4800, mix_frames_total - mix_frame);
                 if (!enc.push_audio_frames(opts.mix_pcm->data() + mix_frame * 2,
                                            static_cast<uint32_t>(take), t)) {
+                    CL_ERROR("Edit", "mixed audio write failed");
+                    render_ok = false;
                     break;
                 }
                 mix_frame += take;
             }
+            if (!render_ok) break;
         } else {
             enc.pump_audio_until(out_ts);
         }
         if (!enc.push_video_frame(scratch.data(), cw, out_ts)) {
-            CL_WARN("Edit", "frame push failed at " + std::to_string(frames));
+            CL_ERROR("Edit", "frame push failed at " + std::to_string(frames));
+            render_ok = false;
+            break;
         }
         ++frames;
 
@@ -352,10 +443,24 @@ bool edit_video(const std::wstring& input, const std::wstring& output, const Edi
             const size_t take = std::min<size_t>(4800, mix_frames_total - mix_frame);
             if (!enc.push_audio_frames(opts.mix_pcm->data() + mix_frame * 2,
                                        static_cast<uint32_t>(take), t)) {
+                CL_ERROR("Edit", "mixed audio tail write failed");
+                render_ok = false;
                 break;
             }
             mix_frame += take;
         }
+    }
+    if (frames == 0) {
+        CL_ERROR("Edit", "selected range contains no decodable video frames");
+        render_ok = false;
+    }
+    if (!render_ok) {
+        enc.abort();
+        reader.Reset();
+        MFShutdown();
+        if (com_here) CoUninitialize();
+        DeleteFileW(output.c_str());
+        return false;
     }
     ok = enc.finish();
     reader.Reset();
@@ -373,20 +478,31 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
                         const EditOptions& opts,
                         const std::function<bool(int)>& progress) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(co) && co != RPC_E_CHANGED_MODE) {
+        CL_ERROR("EditProject", "COM initialization failed (hr=" + hr_hex(co) + ")");
+        return false;
+    }
     const bool com_here = SUCCEEDED(co);
     const HRESULT mf = MFStartup(MF_VERSION);
     bool ok = false;
     cliplite::encoder::MediaFoundationEncoder enc;
+    bool output_may_exist = false;
     auto fail = [&](const std::string& what) {
         CL_ERROR("EditProject", what);
         // Abort first: without it the encoder destructor would Finalize()
         // and resurrect the just-deleted partial file.
         enc.abort();
-        DeleteFileW(output.c_str());
+        if (output_may_exist) DeleteFileW(output.c_str());
         if (SUCCEEDED(mf)) MFShutdown();
         if (com_here) CoUninitialize();
         return false;
     };
+
+    if (FAILED(mf)) {
+        CL_ERROR("EditProject", "MFStartup failed (hr=" + hr_hex(mf) + ")");
+        if (com_here) CoUninitialize();
+        return false;
+    }
 
     if (segments.empty()) return fail("no segments");
     for (const auto& s : segments) {
@@ -410,11 +526,15 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
         HRESULT hr = MFCreateSourceReaderFromURL(segments[si].input.c_str(), nullptr, &probe);
         if (FAILED(hr)) return fail("open input failed");
         Microsoft::WRL::ComPtr<IMFMediaType> native;
-        probe->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &native);
-        if (native) {
-            MFGetAttributeSize(native.Get(), MF_MT_FRAME_SIZE, &m.sw, &m.sh);
-            if (si == 0)
-                MFGetAttributeRatio(native.Get(), MF_MT_FRAME_RATE, &fps_num, &fps_den);
+        hr = probe->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &native);
+        if (FAILED(hr) || !native ||
+            FAILED(MFGetAttributeSize(native.Get(), MF_MT_FRAME_SIZE, &m.sw, &m.sh))) {
+            return fail("input has no readable video format");
+        }
+        if (si == 0) {
+            MFGetAttributeRatio(native.Get(), MF_MT_FRAME_RATE, &fps_num, &fps_den);
+        }
+        {
             // Phone clips stored landscape + rotation flag decode sideways;
             // swap so all downstream math sees display orientation.
             UINT32 rot = 0;
@@ -430,11 +550,17 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
         if (SUCCEEDED(probe->GetPresentationAttribute(
                 static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &var)) &&
             var.vt == VT_UI8) {
-            m.dur_ms = static_cast<int64_t>(var.uhVal.QuadPart / 10000);
+            const ULONGLONG duration_ms = var.uhVal.QuadPart / 10000;
+            if (duration_ms <= static_cast<ULONGLONG>(std::numeric_limits<int64_t>::max()))
+                m.dur_ms = static_cast<int64_t>(duration_ms);
         }
         PropVariantClear(&var);
         probe.Reset();
-        if (m.sw == 0 || m.sh == 0) return fail("segment source has no video");
+        if (m.sw < 16 || m.sh < 16 || m.sw > static_cast<UINT32>(INT_MAX) ||
+            m.sh > static_cast<UINT32>(INT_MAX) || (m.sw & 1u) != 0 ||
+            (m.sh & 1u) != 0 || m.dur_ms <= 0) {
+            return fail("segment source has invalid video dimensions or duration");
+        }
         const int64_t e = segments[si].end_ms > 0
                               ? std::min<int64_t>(segments[si].end_ms, m.dur_ms)
                               : m.dur_ms;
@@ -450,10 +576,19 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
     const UINT32 sw = media[0].sw, sh = media[0].sh;
     // Output durations are speed-adjusted: twice as fast = half the time.
     int64_t total_ms = 0;
+    constexpr int64_t kMaxTimelineMs = std::numeric_limits<int64_t>::max() / 10'000;
     for (size_t si = 0; si < segments.size(); ++si) {
-        total_ms += static_cast<int64_t>(std::llround(
-            static_cast<double>(media[si].end_ms - segments[si].start_ms) /
-            segments[si].speed));
+        const long double output_duration =
+            static_cast<long double>(media[si].end_ms - segments[si].start_ms) /
+            static_cast<long double>(segments[si].speed);
+        if (!std::isfinite(output_duration) || output_duration <= 0.0L ||
+            output_duration > static_cast<long double>(kMaxTimelineMs - total_ms)) {
+            return fail("project duration is out of range");
+        }
+        const int64_t segment_output_ms = static_cast<int64_t>(std::llround(output_duration));
+        if (segment_output_ms <= 0 || segment_output_ms > kMaxTimelineMs - total_ms)
+            return fail("project duration is out of range");
+        total_ms += segment_output_ms;
     }
     if (total_ms <= 0) return fail("project has no duration");
     const int64_t total_hns = total_ms * 10'000;
@@ -492,7 +627,10 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
     const bool use_fit = boxw > 0;
 
     const bool use_mix = opts.mix_pcm != nullptr && !opts.mix_pcm->empty();
-    const size_t mix_frames_total = use_mix ? opts.mix_pcm->size() / 2 : 0;
+    const size_t mix_frames_total = use_mix
+                                       ? audio_frames_within(total_hns,
+                                                             opts.mix_pcm->size() / 2)
+                                       : 0;
     size_t mix_frame = 0;
 
     // Fit canvas: working frame becomes the aspect box (blur fractions and
@@ -573,10 +711,14 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
     bool enc_ok = false;
     if (use_mix) {
         enc_ok = enc.start(output, cfg);
+    } else if (segments.size() == 1 && !opts.force_video_only &&
+               segments[0].speed != 1.0) {
+        return fail("speed-adjusted export needs processed audio or video-only mode");
     } else if (segments.size() == 1 && !opts.force_video_only) {
         cliplite::encoder::AudioPassthrough ap;
         ap.input = segments[0].input;
         ap.start_hns = segments[0].start_ms * 10'000;
+        ap.end_hns = segments[0].end_ms > 0 ? segments[0].end_ms * 10'000 : -1;
         enc_ok = enc.start(output, cfg, ap);
     } else {
         // No stems (old clips) + several segments: video-only rather than a
@@ -584,6 +726,7 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
         enc_ok = enc.start(output, cfg);
         CL_WARN("EditProject", "no mix for multi-segment project, video-only");
     }
+    output_may_exist = true;
     if (!enc_ok) return fail("encoder start failed");
 
     std::vector<uint8_t> scratch(static_cast<size_t>(cw) * ch * 3 / 2);
@@ -632,12 +775,19 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
         if (FAILED(hr)) return fail("NV12 setup failed");
         INT32 stride_signed = 0;
         Microsoft::WRL::ComPtr<IMFMediaType> cur_type;
-        reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur_type);
-        if (cur_type)
-            cur_type->GetUINT32(MF_MT_DEFAULT_STRIDE,
-                                reinterpret_cast<UINT32*>(&stride_signed));
+        hr = reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &cur_type);
+        if (FAILED(hr) || !cur_type ||
+            FAILED(cur_type->GetUINT32(MF_MT_DEFAULT_STRIDE,
+                                       reinterpret_cast<UINT32*>(&stride_signed)))) {
+            stride_signed = swi;
+        }
         const size_t src_stride =
             stride_signed > 0 ? static_cast<size_t>(stride_signed) : static_cast<size_t>(swi);
+        size_t src_frame_bytes = 0;
+        if (src_stride < sm.sw || !nv12_frame_size(src_stride, sm.sh, &src_frame_bytes) ||
+            src_frame_bytes > std::numeric_limits<DWORD>::max()) {
+            return fail("invalid decoded NV12 frame layout");
+        }
         // Clamp the project crop window into THIS file (imported clips may
         // differ in resolution); the export scaler normalizes to ow/oh after.
         const int scx = even_down(clampi(cx, 0, swi - 2));
@@ -679,35 +829,38 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
         PropVariantInit(&pos);
         pos.vt = VT_I8;
         pos.hVal.QuadPart = start_hns;
-        reader->SetCurrentPosition(GUID_NULL, pos);
+        hr = reader->SetCurrentPosition(GUID_NULL, pos);
         PropVariantClear(&pos);
+        if (FAILED(hr)) return fail("seek to project segment failed");
 
+        int segment_frames = 0;
         while (true) {
             DWORD flags = 0;
             LONGLONG ts = 0;
             Microsoft::WRL::ComPtr<IMFSample> sample;
             hr = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags,
                                     &ts, &sample);
-            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) break;
+            if (FAILED(hr)) return fail("project video read failed (hr=" + hr_hex(hr) + ")");
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) break;
             if (!sample || (flags & MF_SOURCE_READERF_STREAMTICK)) continue;
             if (ts >= end_hns) break;
             if (ts < start_hns) continue;
 
             Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
-            if (FAILED(sample->ConvertToContiguousBuffer(&buf))) break;
+            if (FAILED(sample->ConvertToContiguousBuffer(&buf)))
+                return fail("project frame buffer conversion failed");
             BYTE* data = nullptr;
-            DWORD max_len = 0;
             DWORD cur_len = 0;
             HRESULT lock_hr = buf->Lock(&data, nullptr, &cur_len);
             if (FAILED(lock_hr) || !data) {
                 if (SUCCEEDED(lock_hr)) buf->Unlock();
-                break;
+                return fail("project frame buffer lock failed");
             }
-            // Fail closed on truncated samples: the crop copy below reads a
-            // full scw*sch frame plus chroma.
-            if (cur_len < static_cast<DWORD>(scw) * sch * 3 / 2) {
+            // Crop offsets use the full source stride and height, so validate
+            // the complete decoded NV12 layout before touching the buffer.
+            if (static_cast<size_t>(cur_len) < src_frame_bytes) {
                 buf->Unlock();
-                break;
+                return fail("project frame buffer is truncated");
             }
             uint8_t* y_dst = scratch.data();
             uint8_t* uv_dst = scratch.data() + static_cast<size_t>(scw) * sch;
@@ -854,7 +1007,7 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
                             std::min<size_t>(4800, mix_frames_total - mix_frame);
                         if (!enc.push_audio_frames(opts.mix_pcm->data() + mix_frame * 2,
                                                    static_cast<uint32_t>(take), t)) {
-                            break;
+                            return fail("project mixed audio write failed");
                         }
                         mix_frame += take;
                     }
@@ -862,9 +1015,10 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
                     enc.pump_audio_until(last_emit_hns);
                 }
                 if (!enc.push_video_frame(frame_out, frame_stride, last_emit_hns)) {
-                    CL_WARN("EditProject", "frame push failed at " + std::to_string(frames));
+                    return fail("project frame write failed at " + std::to_string(frames));
                 }
                 ++frames;
+                ++segment_frames;
 
                 if ((frames % 30) == 0 && progress) {
                     if (!progress(static_cast<int>(std::min<int64_t>(
@@ -880,6 +1034,8 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
                 }
             }
         }
+        if (segment_frames == 0)
+            return fail("project segment contains no decodable video frames");
         out_base_hns += seg_out_hns;
         reader.Reset();
     }
@@ -889,7 +1045,7 @@ bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::
             const size_t take = std::min<size_t>(4800, mix_frames_total - mix_frame);
             if (!enc.push_audio_frames(opts.mix_pcm->data() + mix_frame * 2,
                                        static_cast<uint32_t>(take), t)) {
-                break;
+                return fail("project mixed audio tail write failed");
             }
             mix_frame += take;
         }

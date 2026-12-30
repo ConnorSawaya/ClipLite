@@ -21,7 +21,9 @@ add_library(cliplite_core STATIC
     src/config.cpp
     src/util/string.cpp
     src/hotkeys.cpp
-    src/replay/ring_buffer.cpp
+    src/replay/clip_layout.cpp
+    src/encoder/h264_bitstream.cpp
+    src/audio/timeline_mixer.cpp
     src/library/timeline.cpp
     src/audio/stem_mixer.cpp
     src/audio/stem_writer.cpp
@@ -45,13 +47,16 @@ add_library(cliplite_media STATIC
     src/graphics/d3d11_device.cpp
     src/graphics/frame_converter.cpp
     src/encoder/media_foundation.cpp
-    src/audio/wasapi_loopback.cpp
-    src/audio/wasapi_mic.cpp
+    src/encoder/h264_encoder.cpp
+    src/encoder/aac_encoder.cpp
+    src/graphics/nv12_converter.cpp
+    src/audio/audio_input.cpp
     src/audio/pcm_decode.cpp
     src/audio/session_monitor.cpp
     src/audio/process_loopback.cpp
     src/capture/dxgi_capture.cpp
     src/replay/clip_remux.cpp
+    src/replay/packet_ring.cpp
     src/replay/replay_recorder.cpp
     src/replay/recovery.cpp
     src/detection/game_namer.cpp
@@ -70,7 +75,7 @@ add_library(cliplite_media STATIC
 )
 target_link_libraries(cliplite_media PUBLIC
     cliplite_core
-    d3d11 dxgi mf mfplat mfreadwrite mfuuid ole32 mmdevapi version
+    d3d11 dxgi mf mfplat mfreadwrite mfuuid wmcodecdspuuid strmiids ole32 mmdevapi version windowscodecs dwmapi
 )
 target_include_directories(cliplite_media PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -86,17 +91,27 @@ add_executable(cliplite_app WIN32
     src/app/main.cpp
     src/app/tray.cpp
     src/app/startup.cpp
-    src/ui/webview_window.cpp
-    src/ui/settings_window.cpp
+    src/app/recorder_service.cpp
+    src/ui/window.cpp
+    src/ui/window_input.cpp
+    src/ui/window_library.cpp
+    src/ui/window_parts.cpp
+    src/ui/window_settings.cpp
+    src/ui/accessibility.cpp
+    src/ui/canvas.cpp
+    src/ui/clip_files.cpp
+    src/ui/clip_player.cpp
     assets/cliplite.rc
+)
+set_source_files_properties(assets/cliplite.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/cliplite.ico"
 )
 set_target_properties(cliplite_app PROPERTIES OUTPUT_NAME "ClipLite")
 target_include_directories(cliplite_app PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2
 )
 target_link_libraries(cliplite_app PRIVATE cliplite_core cliplite_media shell32 ole32 comctl32 dwmapi advapi32 uxtheme
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/x64/WebView2LoaderStatic.lib)
+    d2d1 dwrite dxguid windowscodecs uiautomationcore imm32)
 target_compile_definitions(cliplite_app PRIVATE UNICODE _UNICODE)
 if(MSVC)
     target_compile_options(cliplite_app PRIVATE /W4 /permissive- /EHsc)
@@ -105,13 +120,6 @@ if(MSVC)
 else()
     target_compile_options(cliplite_app PRIVATE -Wall -Wextra)
 endif()
-
-# Ship the web UI next to the exe for dev runs and installs.
-add_custom_command(TARGET cliplite_app POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        ${CMAKE_CURRENT_SOURCE_DIR}/assets/web $<TARGET_FILE_DIR:cliplite_app>/web
-)
-install(DIRECTORY assets/web/ DESTINATION web)
 
 # A per-user install places the executable in a stable location and creates a
 # Start Menu shortcut so Windows Search can discover ClipLite like a normal app.
@@ -127,7 +135,10 @@ if(CLIPLITE_BUILD_TESTS)
     enable_testing()
     add_executable(cliplite_tests
         tests/test_main.cpp
-        tests/test_ring_buffer.cpp
+        tests/test_clip_layout.cpp
+        tests/test_frame_pacer.cpp
+        tests/test_h264_bitstream.cpp
+        tests/test_timeline_mixer.cpp
         tests/test_config.cpp
         tests/test_string.cpp
         tests/test_hotkeys.cpp
@@ -184,7 +195,7 @@ if(CLIPLITE_BUILD_TESTS)
     add_executable(cliplite_replay_test
         tests/replay_selftest.cpp
     )
-    target_link_libraries(cliplite_replay_test PRIVATE cliplite_media)
+    target_link_libraries(cliplite_replay_test PRIVATE cliplite_media psapi)
     if(MSVC)
         target_compile_options(cliplite_replay_test PRIVATE /W4 /permissive- /EHsc)
     endif()

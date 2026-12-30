@@ -7,10 +7,13 @@
 #include <uxtheme.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
+#include <limits>
 
 #include "cliplite/log.h"
 #include "cliplite/library/export_clip.h"
@@ -114,29 +117,33 @@ int64_t get_dlg_ms(HWND dlg, int id, int64_t fallback_ms) {
     GetDlgItemTextW(dlg, id, buf, _countof(buf));
     wchar_t* endp = nullptr;
     const double v = wcstod(buf, &endp);
-    if (endp == buf || v < 0) return fallback_ms;
-    return static_cast<int64_t>(v * 1000.0);
+    if (endp == buf || !std::isfinite(v) || v < 0) return fallback_ms;
+    while (*endp && iswspace(*endp)) ++endp;
+    if (*endp != L'\0' ||
+        v > static_cast<double>(std::numeric_limits<int64_t>::max() / 1000)) {
+        return fallback_ms;
+    }
+    const double milliseconds = v * 1000.0;
+    if (!std::isfinite(milliseconds) ||
+        milliseconds >= static_cast<double>(std::numeric_limits<int64_t>::max())) {
+        return fallback_ms;
+    }
+    return static_cast<int64_t>(milliseconds);
 }
 
 std::wstring format_duration(int64_t ms) {
+    if (ms < 0) ms = 0;
+    const int64_t total_seconds = ms / 1000;
     wchar_t buf[32];
-    swprintf_s(buf, L"%02lld:%02lld", static_cast<long long>(ms / 60000),
-               static_cast<long long>((ms / 1000) % 60));
-    return buf;
-}
-
-std::wstring date_label_from_filename(const std::wstring& filename) {
-    const auto us = filename.find(L'_');
-    if (us == std::wstring::npos) return filename;
-    const std::wstring stamp = filename.substr(us + 1);
-    int y = 0, mo = 0, d = 0, hh = 0, mm = 0, ss = 0;
-    if (swscanf_s(stamp.c_str(), L"%d-%d-%d_%d-%d-%d", &y, &mo, &d, &hh, &mm, &ss) != 6) {
-        return stamp;
+    if (total_seconds >= 3600) {
+        swprintf_s(buf, L"%02lld:%02lld:%02lld",
+                   static_cast<long long>(total_seconds / 3600),
+                   static_cast<long long>((total_seconds / 60) % 60),
+                   static_cast<long long>(total_seconds % 60));
+    } else {
+        swprintf_s(buf, L"%02lld:%02lld", static_cast<long long>(total_seconds / 60),
+                   static_cast<long long>(total_seconds % 60));
     }
-    static const wchar_t* months[] = {L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun",
-                                      L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec"};
-    wchar_t buf[32];
-    swprintf_s(buf, L"%s %d %02d:%02d", months[(mo - 1) % 12], d, hh, mm);
     return buf;
 }
 
@@ -172,14 +179,17 @@ struct TrimParams {
 };
 
 std::wstring unique_trim_path(const std::filesystem::path& src) {
-    std::filesystem::path out = src.parent_path() / (src.stem().wstring() + L"_trimmed.mp4");
-    int n = 1;
-    while (std::filesystem::exists(out)) {
-        out = src.parent_path() /
-              (src.stem().wstring() + L"_trimmed_" + std::to_wstring(n++) + L".mp4");
-        if (n > 99) break;
+    for (uint32_t n = 0; n < 1'000'000; ++n) {
+        std::wstring suffix = L"_trimmed";
+        if (n > 0) suffix += L"_" + std::to_wstring(n);
+        const std::filesystem::path out =
+            src.parent_path() / (src.stem().wstring() + suffix + L".mp4");
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(out, ec);
+        if (ec) return {};
+        if (!exists) return out.wstring();
     }
-    return out.wstring();
+    return {};
 }
 
 INT_PTR CALLBACK trim_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
@@ -201,20 +211,26 @@ INT_PTR CALLBACK trim_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             auto* tp = reinterpret_cast<TrimParams*>(GetWindowLongPtrW(dlg, DWLP_USER));
             const int64_t start_ms = get_dlg_ms(dlg, IDC_TRIM_START, -1);
             int64_t end_ms = get_dlg_ms(dlg, IDC_TRIM_END, -1);
+            const bool rounded_past_end =
+                tp && end_ms > tp->duration_ms && end_ms - tp->duration_ms <= 1;
             if (!tp || start_ms < 0 || end_ms < 0 || end_ms <= start_ms ||
-                end_ms > tp->duration_ms + 1) {
-                // +1ms tolerance for float rounding (e.g. "61.900" -> 61900).
-                if (!(tp && end_ms > tp->duration_ms &&
-                      end_ms <= tp->duration_ms + 1)) {
-                    MessageBoxW(dlg, L"Enter a valid range within the clip length.", L"Trim",
-                                MB_OK | MB_ICONWARNING);
-                    return TRUE;
-                }
+                (end_ms > tp->duration_ms && !rounded_past_end)) {
+                MessageBoxW(dlg, L"Enter a valid range within the clip length.", L"Trim",
+                            MB_OK | MB_ICONWARNING);
+                return TRUE;
+            }
+            // +1ms tolerance for decimal rounding at the displayed clip end.
+            if (rounded_past_end) {
                 end_ms = tp->duration_ms;
             }
 
             const std::filesystem::path src(tp->path);
             const std::wstring out = unique_trim_path(src);
+            if (out.empty()) {
+                MessageBoxW(dlg, L"Could not choose a safe output name.", L"Trim",
+                            MB_OK | MB_ICONERROR);
+                return TRUE;
+            }
             if (cliplite::library::export_trimmed(tp->path, out, start_ms,
                                                   end_ms)) {
                 const std::wstring name = std::filesystem::path(out).filename().wstring();
@@ -426,8 +442,8 @@ void LibraryWindow::refresh_list() {
 
         const int64_t dur = cliplite::library::ClipLibrary::probe_duration_ms(c.path);
         const std::wstring d = format_duration(dur);
-        const std::wstring date = date_label_from_filename(c.filename);
         ListView_SetItemText(list_, item.iItem, 1, const_cast<LPWSTR>(d.c_str()));
+        const std::wstring date = cliplite::util::utf8_to_wide(c.date_label);
         ListView_SetItemText(list_, item.iItem, 2, const_cast<LPWSTR>(date.c_str()));
     }
     himl_ = fresh;

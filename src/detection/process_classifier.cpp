@@ -43,6 +43,22 @@ const std::vector<std::string>& launcher_exes() {
     return v;
 }
 
+// Programs people use in full screen that are not games.
+const std::vector<std::string>& other_apps() {
+    static const std::vector<std::string> v = {
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe",
+        "vivaldi.exe", "arc.exe", "zen.exe", "msedgewebview2.exe", "vlc.exe", "mpc-hc64.exe",
+        "mpv.exe", "potplayermini64.exe", "wmplayer.exe", "microsoft.media.player.exe",
+        "video.ui.exe", "netflix.exe", "spotify.exe", "discord.exe", "slack.exe", "teams.exe",
+        "ms-teams.exe", "zoom.exe", "obs64.exe", "snippingtool.exe", "screenclippinghost.exe",
+        "screensketch.exe", "photos.exe", "powerpnt.exe", "winword.exe", "excel.exe",
+        "acrobat.exe", "code.exe", "cursor.exe", "devenv.exe", "windowsterminal.exe",
+        "claude.exe", "moonlight.exe", "parsecd.exe", "mstsc.exe", "anydesk.exe",
+        "pickerhost.exe", "cliplite.exe",
+    };
+    return v;
+}
+
 const std::vector<std::string>& known_games() {
     static const std::vector<std::string> v = {
         "minecraft.exe", "csgo.exe", "cs2.exe", "valorant.exe",
@@ -73,6 +89,7 @@ ProcessClass classify_process(const std::string& exe_name_lower,
     if (contains(overlay_exes(), exe_name_lower)) return ProcessClass::Overlay;
     if (contains(launcher_exes(), exe_name_lower)) return ProcessClass::Launcher;
     if (contains(known_games(), exe_name_lower)) return ProcessClass::Game;
+    if (contains(other_apps(), exe_name_lower)) return ProcessClass::Unknown;
 
     // Install-dir heuristics (games launched from a known platform library).
     if (exe_path_lower.find("steamapps\\common") != std::string::npos ||

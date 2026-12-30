@@ -33,6 +33,7 @@ void mf_drop_reference();
 struct AudioPassthrough {
     std::wstring input;
     int64_t start_hns = 0;  // source time where the new file's t=0 begins
+    int64_t end_hns = -1;    // exclusive source end; -1 keeps audio through EOF
 };
 
 // Media Foundation Sink Writer encoder: NV12 video -> H.264, float PCM -> AAC,
@@ -82,9 +83,11 @@ private:
     Microsoft::WRL::ComPtr<IMFSourceReader> pt_reader_;
     int pt_src_audio_idx_ = -1;
     DWORD pt_out_stream_ = 0;
-    LONGLONG pt_base_ = -1;       // first written source ts, rebased to t=0
+    LONGLONG pt_base_ = -1;       // source timestamp corresponding to output t=0
     LONGLONG pt_seek_ = 0;        // requested source start
+    LONGLONG pt_end_ = -1;        // exclusive source end; -1 means unbounded
     bool pt_active_ = false;
+    bool pt_failed_ = false;
     EncoderConfig cfg_{};
     DWORD video_stream_ = 0;
     DWORD audio_stream_ = 0;

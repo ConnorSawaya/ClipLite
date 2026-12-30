@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <string>
 
@@ -47,14 +48,23 @@ public:
     }
 
     bool save(const std::string& path) const {
-        std::ofstream out(path);
-        if (!out.is_open()) return false;
-        for (const auto& [section, kv] : sections_) {
-            out << "[" << section << "]\n";
-            for (const auto& [k, v] : kv) out << k << "=" << v << "\n";
-            out << "\n";
+        // Written beside the old file and swapped in: a crash or a full disk in
+        // between must not cost the user their settings.
+        const std::string fresh = path + ".new";
+        {
+            std::ofstream out(fresh, std::ios::trunc);
+            if (!out.is_open()) return false;
+            for (const auto& [section, kv] : sections_) {
+                out << "[" << section << "]\n";
+                for (const auto& [k, v] : kv) out << k << "=" << v << "\n";
+                out << "\n";
+            }
+            out.flush();
+            if (!out.good()) return false;
         }
-        return true;
+        std::error_code ec;
+        std::filesystem::rename(fresh, path, ec);
+        return !ec;
     }
 
     bool has(const std::string& section, const std::string& key) const {
@@ -172,6 +182,16 @@ bool Settings::load(const std::string& path) {
     general.game_focus_timeout_sec =
         ini.get_int("general", "game_focus_timeout_sec", general.game_focus_timeout_sec);
     general.quality_preset = ini.get("general", "quality_preset", general.quality_preset);
+
+    // A file edited by hand must not be able to stop the recorder.
+    recording.replay_duration_sec = std::clamp(recording.replay_duration_sec, 5, 7200);
+    recording.fps = std::clamp(recording.fps, 1, 240);
+    recording.bitrate_mbps = std::clamp(recording.bitrate_mbps, 1, 200);
+    recording.resolution = std::clamp(recording.resolution, 0, 4320);
+    recording.display_index = std::clamp(recording.display_index, 0, 63);
+    audio.mic_volume = std::clamp(audio.mic_volume, 0, 200);
+    audio.desktop_volume = std::clamp(audio.desktop_volume, 0, 200);
+    general.game_focus_timeout_sec = std::clamp(general.game_focus_timeout_sec, 0, 3600);
 
     games.clear();
     for (const auto& [section, kv] : ini.sections()) {

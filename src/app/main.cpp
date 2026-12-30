@@ -1,15 +1,15 @@
-﻿#include <windows.h>
+#include <windows.h>
 #include <shellapi.h>
 
-#include <atomic>
+#include <algorithm>
 #include <cwchar>
 #include <filesystem>
 #include <memory>
-#include <mutex>
 #include <set>
 #include <string>
-#include <thread>
+#include <utility>
 
+#include "cliplite/app/recorder_service.h"
 #include "cliplite/app/startup.h"
 #include "cliplite/app/tray.h"
 #include "cliplite/config.h"
@@ -17,51 +17,49 @@
 #include "cliplite/detection/game_detector.h"
 #include "cliplite/hotkeys.h"
 #include "cliplite/log.h"
-#include "cliplite/replay/recovery.h"
-#include "cliplite/replay/replay_recorder.h"
 #include "cliplite/ui/library_window.h"
-#include "cliplite/ui/settings_window.h"
 #include "cliplite/util/win_utf8.h"
 
 namespace {
 
-constexpr UINT WM_APP_TRAY = WM_APP + 1;
-constexpr UINT WM_APP_CLIP_SAVED = WM_APP + 2;
-constexpr UINT WM_APP_LOW_DISK = WM_APP + 3;
-constexpr UINT WM_APP_SETTINGS_CHANGED = WM_APP + 4;
-constexpr UINT WM_APP_CLIP_FAILED = WM_APP + 5;
-constexpr UINT HOTKEY_SAVE_CLIP = 1;
+using cliplite::app::RecorderEvent;
+using cliplite::app::RecorderState;
+using cliplite::util::utf8_to_wide;
+using cliplite::util::wide_to_utf8;
 
-constexpr UINT ID_TRAY_RECORDING = 1000;
+constexpr UINT WM_APP_TRAY = WM_APP + 1;
+constexpr UINT WM_APP_RECORDER = WM_APP + 2;
+constexpr UINT WM_APP_COMMAND = WM_APP + 3;  // from a second ClipLite.exe
+constexpr UINT WM_APP_SETTINGS_CHANGED = WM_APP + 4;
+constexpr UINT WM_APP_WINDOW_CLOSED = WM_APP + 5;
+constexpr UINT HOTKEY_SAVE_CLIP = 1;
+constexpr UINT kTimer = 1;
+
+constexpr WPARAM kCommandOpen = 1;
+constexpr WPARAM kCommandClip = 2;
+constexpr WPARAM kCommandExit = 3;
+
+constexpr UINT ID_TRAY_EXIT = 1002;
 constexpr UINT ID_TRAY_SAVE_CLIP = 1001;
 constexpr UINT ID_TRAY_OPEN_LIBRARY = 1003;
 constexpr UINT ID_TRAY_SETTINGS = 1004;
-constexpr UINT ID_TRAY_EXIT = 1002;
-
-constexpr const wchar_t* kWindowClassName = L"ClipLiteHiddenWindow";
 
 HINSTANCE g_hInst = nullptr;
 HWND g_hwnd = nullptr;
 cliplite::app::TrayIcon g_tray;
 UINT g_wmTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+// Set by --test-instance: runs beside the user's own ClipLite without touching
+// their autostart entry. (Its folders come from LOCALAPPDATA and USERPROFILE.)
+std::wstring g_instance;
 
-std::unique_ptr<cliplite::replay::ReplayRecorder> g_recorder;
-std::thread g_recorder_thread;
-std::atomic<bool> g_recorder_stop{false};
-std::atomic<bool> g_save_requested{false};
-std::mutex g_clip_mutex;
-std::wstring g_last_clip;
-std::mutex g_recorder_mutex;
+std::unique_ptr<cliplite::app::RecorderService> g_recorder;
 cliplite::detection::GameDetector g_detector;
-cliplite::detection::CaptureSelector g_selector(30000);
+cliplite::detection::CaptureSelector g_selector;
 std::string g_current_game;
 std::string g_current_exe;
-std::string g_last_reported_exe;
 std::unique_ptr<cliplite::ui::LibraryWindow> g_library;
-std::unique_ptr<cliplite::ui::SettingsWindow> g_settings_win;
 cliplite::Settings g_settings;
-uint32_t g_hotkey_mods = 0;
-uint32_t g_hotkey_vk = VK_F8;
+std::string g_hotkey_problem;
 
 void console_write(const wchar_t* s) {
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -76,212 +74,251 @@ std::wstring env_or(const wchar_t* var, const wchar_t* fallback) {
     return (n > 0 && n < MAX_PATH) ? std::wstring(buf) : std::wstring(fallback);
 }
 
-std::string w2u8(const std::wstring& w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    if (!s.empty() && s.back() == '\0') s.pop_back();
-    return s;
+std::wstring data_dir() {
+    return env_or(L"LOCALAPPDATA", L"C:\\Temp") + L"\\ClipLite";
 }
 
-std::wstring default_clip_dir() {
+std::wstring clip_dir() {
+    if (!g_settings.storage.clip_folder.empty())
+        return utf8_to_wide(g_settings.storage.clip_folder);
     return env_or(L"USERPROFILE", L"C:\\") + L"\\Videos\\ClipLite";
 }
 
-std::wstring default_buffer_dir() {
-    return env_or(L"LOCALAPPDATA", L"C:\\Temp") + L"\\ClipLite\\Buffer";
-}
-
 std::string settings_path() {
-    return w2u8(env_or(L"LOCALAPPDATA", L"C:\\Temp") + L"\\ClipLite\\settings.ini");
+    return wide_to_utf8(data_dir() + L"\\settings.ini");
 }
 
-void notify_user(const std::wstring& title, const std::wstring& body);
+std::wstring window_class_name() {
+    return L"ClipLiteHiddenWindow" + g_instance;
+}
 
-// Recorder worker thread: owns the capture/encode/replay pipeline. Runs until
-// g_recorder_stop is set; the F8/tray "Save Clip" action sets g_save_requested.
-void recorder_thread_main() {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(hr)) {
-        CL_ERROR("App", "recorder thread COM init failed");
-        return;
-    }
-
+cliplite::replay::RecorderConfig recorder_config() {
+    const auto& r = g_settings.recording;
     cliplite::replay::RecorderConfig cfg;
-    cfg.fps = static_cast<uint32_t>(g_settings.recording.fps);
-    cfg.video_bitrate_bps = static_cast<uint32_t>(g_settings.recording.bitrate_mbps) * 1'000'000;
-    cfg.replay_ms = static_cast<uint32_t>(g_settings.recording.replay_duration_sec) * 1000;
-    if (g_settings.recording.display_index >= 0)
-        cfg.display_index = static_cast<uint32_t>(g_settings.recording.display_index);
-    cfg.source_mode = g_settings.recording.source_mode;
-    cfg.source_window_exe = g_settings.recording.source_window_exe;
-    cfg.source_window_title = g_settings.recording.source_window_title;
-    if (cfg.source_mode == "window") {
-        // Isolated window capture (WGC backend) lands next: record the full
-        // display meanwhile rather than failing. One reminder per session.
-        static bool reminded = false;
-        if (!reminded) {
-            reminded = true;
-            notify_user(L"Window capture is almost here",
-                        L"Isolated per-window recording lands in the next update \u2014 "
-                        L"recording the entire display for now.");
-        }
-        CL_INFO("App", "window source selected (" + cfg.source_window_exe +
-                           ") - display fallback until WGC backend lands");
-    }
+    cfg.fps = static_cast<uint32_t>(r.fps);
+    cfg.video_bitrate_bps = static_cast<uint32_t>(r.bitrate_mbps) * 1'000'000;
+    cfg.max_height = static_cast<uint32_t>(r.resolution);
+    cfg.replay_ms = static_cast<uint32_t>(r.replay_duration_sec) * 1000;
+    cfg.display_index = static_cast<uint32_t>(r.display_index);
+    cfg.source_mode = r.source_mode;
+    cfg.source_window_exe = r.source_window_exe;
+    cfg.source_window_title = r.source_window_title;
     cfg.desktop_audio = g_settings.audio.desktop_enabled;
     cfg.mic_enabled = g_settings.audio.mic_enabled;
-    cfg.mic_device = cliplite::util::utf8_to_wide(g_settings.audio.mic_device);
-    // 10 s segments: replay trim precision is bounded by segment length, and
-    // each rotation creates a fresh MF sink writer + hardware MFT, so shorter
-    // segments multiply driver handle churn for no visible benefit.
-    cfg.segment_ms = 10'000;
+    cfg.mic_device = utf8_to_wide(g_settings.audio.mic_device);
+    cfg.desktop_gain = static_cast<float>(g_settings.audio.desktop_volume) / 100.0f;
+    cfg.mic_gain = static_cast<float>(g_settings.audio.mic_volume) / 100.0f;
     cfg.buffer_dir = g_settings.storage.buffer_folder.empty()
-                         ? default_buffer_dir()
-                         : cliplite::util::utf8_to_wide(g_settings.storage.buffer_folder);
-    cfg.clip_dir = g_settings.storage.clip_folder.empty()
-                       ? default_clip_dir()
-                       : cliplite::util::utf8_to_wide(g_settings.storage.clip_folder);
-    std::error_code ec;
-    std::filesystem::create_directories(cfg.buffer_dir, ec);
-    std::filesystem::create_directories(cfg.clip_dir, ec);
-
-    g_recorder = std::make_unique<cliplite::replay::ReplayRecorder>();
-    if (!g_recorder->start(cfg)) {
-        CL_ERROR("App", "recorder failed to start");
-        g_recorder.reset();
-        CoUninitialize();
-        return;
-    }
-    CL_INFO("App", "replay recorder running");
-
-    uint64_t last_disk_check = 0;
-    while (!g_recorder_stop.load()) {
-        if (!g_recorder->tick()) break;
-        if (g_save_requested.exchange(false)) {
-            const std::wstring clip = g_recorder->save_clip();
-            if (!clip.empty()) {
-                {
-                    std::lock_guard<std::mutex> lock(g_clip_mutex);
-                    g_last_clip = clip;
-                }
-                if (g_hwnd) PostMessageW(g_hwnd, WM_APP_CLIP_SAVED, 0, 0);
-            } else if (g_hwnd) {
-                // Give the user explicit feedback instead of failing silently.
-                PostMessageW(g_hwnd, WM_APP_CLIP_FAILED, 0, 0);
-            }
-        }
-
-        const uint64_t now = GetTickCount64();
-        if (now - last_disk_check > 2000) {
-            last_disk_check = now;
-            const int64_t free_bytes = cliplite::replay::free_disk_bytes(cfg.buffer_dir);
-            if (free_bytes >= 0 && free_bytes < 512LL * 1024 * 1024) {
-                CL_WARN("App", "low disk space, pausing recording");
-                if (g_hwnd) PostMessageW(g_hwnd, WM_APP_LOW_DISK, 0, 0);
-                break;
-            }
-        }
-        Sleep(8);
-    }
-
-    g_recorder->stop();
-    {
-        std::lock_guard<std::mutex> lock(g_recorder_mutex);
-        g_recorder.reset();
-    }
-    CoUninitialize();
-    CL_INFO("App", "recorder stopped");
+                         ? data_dir() + L"\\Buffer"
+                         : utf8_to_wide(g_settings.storage.buffer_folder);
+    cfg.clip_dir = clip_dir();
+    return cfg;
 }
 
-void start_recorder() {
-    if (g_recorder_thread.joinable()) return;
-    g_recorder_stop.store(false);
-    g_recorder_thread = std::thread(recorder_thread_main);
-}
-
-void stop_recorder() {
-    g_recorder_stop.store(true);
-    if (g_recorder_thread.joinable()) g_recorder_thread.join();
-}
-
-// All user-facing balloons go through here so Settings -> Notifications
-// actually silences them (previously the toggle was saved but never read).
+// All user-facing balloons go through here so that Settings > Notifications
+// silences them.
 void notify_user(const std::wstring& title, const std::wstring& body) {
-
-    if (!g_settings.general.notifications) return;
-    g_tray.notify(title, body);
+    if (g_settings.general.notifications) g_tray.notify(title, body);
 }
 
-void trigger_save_clip() {
-    if (g_recorder_thread.joinable()) {
-        g_save_requested.store(true);
-    } else {
-        notify_user(L"Not recording right now",
-                    L"No game detected at the moment - clips save the last 60s of detected games.");
-        CL_INFO("App", "Save Clip requested but recorder is not running");
+std::wstring replay_length_text() {
+    const int s = g_settings.recording.replay_duration_sec;
+    if (s >= 120 && s % 60 == 0) return std::to_wstring(s / 60) + L" minutes";
+    return std::to_wstring(s) + L" seconds";
+}
+
+std::wstring state_text() {
+    const auto status = g_recorder->status();
+    switch (status.state) {
+        case RecorderState::kOff:
+            return g_settings.general.auto_capture ? L"Waiting for a game" : L"Not recording";
+        case RecorderState::kStarting:
+            return L"Starting";
+        case RecorderState::kRecording:
+            if (g_settings.recording.source_mode == "window")
+                return L"Recording " + utf8_to_wide(g_settings.recording.source_window_exe);
+            return L"Recording " +
+                   (g_current_game.empty() ? L"the desktop" : utf8_to_wide(g_current_game));
+        case RecorderState::kRetrying:
+            return L"Not recording: " + utf8_to_wide(status.problem);
+        case RecorderState::kDiskFull:
+            return L"Paused: the disk is almost full";
     }
+    return {};
 }
 
-void open_settings();
+// Shows the state wherever it is on display; each place ignores repeats.
+void show_state() {
+    const std::wstring text = state_text();
+    g_tray.set_tip(L"ClipLite \u2014 " + text);
+    if (!g_library) return;
+    cliplite::ui::StatusView view;
+    view.recording = g_recorder->status().state == RecorderState::kRecording;
+    view.problem = g_recorder->status().state == RecorderState::kRetrying ||
+                   g_recorder->status().state == RecorderState::kDiskFull;
+    view.text = text;
+    view.hotkey = utf8_to_wide(g_settings.hotkeys.save_clip);
+    view.hotkey_problem = utf8_to_wide(g_hotkey_problem);
+    g_library->push_status(view);
+}
+
+void save_clip() {
+    g_recorder->save_clip();
+}
+
+// Registers the hotkey from the settings. Another program may own it.
+void apply_hotkey() {
+    UnregisterHotKey(g_hwnd, HOTKEY_SAVE_CLIP);
+    const std::string known_problem = std::exchange(g_hotkey_problem, {});
+    const std::string& text = g_settings.hotkeys.save_clip;
+    if (text.empty()) return;
+    const auto hk = cliplite::parse_hotkey(text);
+    if (!hk) {
+        g_hotkey_problem = "\"" + text + "\" is not a key ClipLite knows.";
+    } else if (!RegisterHotKey(g_hwnd, HOTKEY_SAVE_CLIP, hk->modifiers | MOD_NOREPEAT, hk->vk)) {
+        g_hotkey_problem = text + " is already used by another program.";
+    }
+    if (g_hotkey_problem.empty() || g_hotkey_problem == known_problem) return;
+    CL_WARN("App", "hotkey: " + g_hotkey_problem);
+    notify_user(L"The clip hotkey does not work",
+                utf8_to_wide(g_hotkey_problem) + L" Choose another one in Settings.");
+}
+
+void apply_autostart() {
+    if (!g_instance.empty()) return;
+    const bool wanted = g_settings.general.start_with_windows;
+    // When it is on, write it again: ClipLite may have been moved.
+    if (wanted || cliplite::app::startup_enabled()) cliplite::app::set_startup_enabled(wanted);
+}
+
+bool ensure_library() {
+    if (g_library) return true;
+    auto library = std::make_unique<cliplite::ui::LibraryWindow>();
+    library->set_clip_request([] { save_clip(); });
+    library->set_closed([] { PostMessageW(g_hwnd, WM_APP_WINDOW_CLOSED, 0, 0); });
+    library->attach_settings(&g_settings, settings_path(), g_hwnd, WM_APP_SETTINGS_CHANGED);
+    if (!library->create(g_hInst, clip_dir())) {
+        CL_ERROR("App", "library window creation failed");
+        return false;
+    }
+    g_library = std::move(library);
+    g_library->notify_detected_game(g_current_exe);
+    show_state();
+    return true;
+}
+
 void open_library() {
-    if (!g_library) {
-        g_library = std::make_unique<cliplite::ui::LibraryWindow>();
-        g_library->set_clip_request([] { trigger_save_clip(); });
-        g_library->set_settings_request([] { open_settings(); });
-        if (!g_library->create(g_hInst, default_clip_dir())) {
-            CL_ERROR("App", "library window creation failed");
-            g_library.reset();
-            return;
-        }
-        g_library->attach_settings(&g_settings, settings_path(), g_hwnd,
-                                   WM_APP_SETTINGS_CHANGED);
-    }
-    g_library->show();
+    if (ensure_library()) g_library->show();
 }
 
 void open_settings() {
-    if (!g_settings_win) {
-        // Settings now lives inside the web UI; keep the native window as a
-        // fallback only if the library window failed to build.
-        if (g_library) {
-            g_library->open_settings_ui();
-            return;
-        }
-        g_settings_win = std::make_unique<cliplite::ui::SettingsWindow>();
-        if (!g_settings_win->create(g_hInst, &g_settings, settings_path(), g_hwnd,
-                                    WM_APP_SETTINGS_CHANGED)) {
-            CL_ERROR("App", "settings window creation failed");
-            g_settings_win.reset();
-            return;
-        }
-    } else if (g_library) {
-        g_library->open_settings_ui();
-        return;
-    }
-    g_settings_win->show();
+    if (ensure_library()) g_library->open_settings_ui();
 }
+
+void on_recorder_event(const RecorderEvent& event) {
+    const std::wstring text = utf8_to_wide(event.text);
+    switch (event.kind) {
+        case RecorderEvent::Kind::kStatus:
+            show_state();
+            break;
+        case RecorderEvent::Kind::kClipSaved: {
+            notify_user(L"Clip saved", std::filesystem::path(text).filename().wstring());
+            if (g_library) g_library->clip_saved(text);
+            break;
+        }
+        case RecorderEvent::Kind::kClipFailed:
+            CL_WARN("App", "clip not saved: " + event.text);
+            notify_user(L"Clip not saved", text);
+            if (g_library) g_library->toast(L"Clip not saved. " + text);
+            break;
+        case RecorderEvent::Kind::kMicReplaced:
+            notify_user(L"Your microphone is not connected",
+                        L"Recording with " + text + L" until it is back.");
+            break;
+        case RecorderEvent::Kind::kMicMissing:
+            notify_user(L"No microphone found",
+                        L"Clips have no voice until you connect one or switch the microphone "
+                        L"off in Settings.");
+            break;
+        case RecorderEvent::Kind::kProblem:
+            notify_user(L"ClipLite can't record", text + L" It keeps trying.");
+            break;
+        case RecorderEvent::Kind::kDiskFull:
+            notify_user(L"Recording is paused",
+                        L"The disk is almost full. ClipLite goes on when 1 GB is free.");
+            break;
+    }
+}
+
+void apply_settings() {
+    apply_hotkey();
+    apply_autostart();
+    g_selector.set_focus_timeout(g_settings.general.game_focus_timeout_sec * 1000);
+    if (g_recorder->active()) g_recorder->start(recorder_config());
+    show_state();
+}
+
+// Once a second: which game is in front, and should it be recorded?
+void watch_games() {
+    const ULONGLONG now = GetTickCount64();
+    const auto sel = g_selector.update(g_detector.detect_foreground(), now);
+    const std::string game = sel.active ? sel.game_name : std::string();
+    const std::string exe = sel.active ? sel.exe_name : std::string();
+    if (game != g_current_game) {
+        CL_INFO("App", game.empty() ? "no game in foreground" : "detected game: " + game);
+        g_current_game = game;
+        g_recorder->set_game_name(game);
+        show_state();
+    }
+    if (exe != g_current_exe) {
+        g_current_exe = exe;
+        if (g_library && !exe.empty()) g_library->notify_detected_game(exe);
+    }
+
+    const auto known = g_settings.games.find(exe);
+    const bool allowed = !exe.empty() && g_settings.general.auto_capture &&
+                         (known == g_settings.games.end() || known->second.auto_capture);
+    const bool wanted = allowed || g_settings.general.capture_desktop_idle;
+    static bool last_wanted = !wanted;
+    static ULONGLONG since = now;
+    if (wanted != last_wanted) {
+        last_wanted = wanted;
+        since = now;
+    }
+    // Not on the first sign: windows flash by while a game starts and ends.
+    if (wanted && !g_recorder->active() && now - since >= 2000) {
+        g_recorder->start(recorder_config());
+    } else if (!wanted && g_recorder->active() && now - since >= 5000) {
+        CL_INFO("App", "nothing to record, recorder stopped");
+        g_recorder->stop();
+        cliplite::app::trim_memory();
+    }
+
+    // One hint per new game and session on how this works.
+    static std::set<std::string> announced;
+    if (allowed && known == g_settings.games.end() && announced.insert(exe).second &&
+        !g_settings.hotkeys.save_clip.empty() && g_hotkey_problem.empty()) {
+        notify_user(L"Recording " + utf8_to_wide(game),
+                    L"Press " + utf8_to_wide(g_settings.hotkeys.save_clip) + L" to save the last " +
+                        replay_length_text() + L".");
+    }
+}
+
 void show_tray_menu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    const bool recording = g_recorder_thread.joinable();
-    std::wstring state = recording ? L"ClipLite \u2014 Recording" : L"ClipLite \u2014 Idle";
-    if (recording && !g_current_game.empty())
-        state += L" (" + cliplite::util::utf8_to_wide(g_current_game) + L")";
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_TRAY_RECORDING, state.c_str());
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, state_text().c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, ID_TRAY_SAVE_CLIP, L"Save Clip");
-    AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LIBRARY, L"Open Clip Library");
+    std::wstring save = L"Save clip";
+    if (g_hotkey_problem.empty() && !g_settings.hotkeys.save_clip.empty())
+        save += L"\t" + utf8_to_wide(g_settings.hotkeys.save_clip);
+    const bool recording = g_recorder->status().state == RecorderState::kRecording;
+    AppendMenuW(menu, MF_STRING | (recording ? 0 : MF_GRAYED), ID_TRAY_SAVE_CLIP, save.c_str());
+    AppendMenuW(menu, MF_STRING, ID_TRAY_OPEN_LIBRARY, L"Open library");
     AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, L"Settings");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
-    const std::string game = g_current_game.empty() ? "None" : g_current_game;
-    const std::wstring line = L"Current Game: " + cliplite::util::utf8_to_wide(game);
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, line.c_str());
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-
     AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, L"Exit");
+    SetMenuDefaultItem(menu, ID_TRAY_OPEN_LIBRARY, FALSE);
 
     POINT pt{};
     GetCursorPos(&pt);
@@ -298,15 +335,15 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const UINT event = LOWORD(lp);
             if (event == WM_RBUTTONUP || event == WM_CONTEXTMENU) {
                 show_tray_menu(hwnd);
-            } else if (event == WM_LBUTTONDBLCLK) {
+            } else if (event == WM_LBUTTONDBLCLK || event == NIN_BALLOONUSERCLICK) {
                 open_library();
             }
-            break;
+            return 0;
         }
         case WM_COMMAND:
             switch (LOWORD(wp)) {
                 case ID_TRAY_SAVE_CLIP:
-                    trigger_save_clip();
+                    save_clip();
                     break;
                 case ID_TRAY_OPEN_LIBRARY:
                     open_library();
@@ -320,162 +357,69 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 default:
                     break;
             }
-            break;
+            return 0;
         case WM_HOTKEY:
-            if (wp == HOTKEY_SAVE_CLIP) trigger_save_clip();
-            break;
-        case WM_APP_CLIP_SAVED: {
-            std::wstring clip;
-            {
-                std::lock_guard<std::mutex> lock(g_clip_mutex);
-                clip = g_last_clip;
-            }
-            const auto slash = clip.find_last_of(L"\\/");
-            const std::wstring name = (slash == std::wstring::npos) ? clip : clip.substr(slash + 1);
-            notify_user(L"Clip saved", name);
-            if (g_library) g_library->refresh_clips();
-            CL_INFO("App", "clip saved notification shown");
-            break;
+            if (wp == HOTKEY_SAVE_CLIP) save_clip();
+            return 0;
+        case WM_APP_RECORDER: {
+            RecorderEvent event;
+            while (g_recorder && g_recorder->next_event(&event)) on_recorder_event(event);
+            return 0;
         }
-        case WM_APP_LOW_DISK:
-            notify_user(L"ClipLite paused", L"Not enough free disk space for the replay buffer.");
-            break;
-        case WM_APP_CLIP_FAILED:
-            notify_user(L"Clip not saved", L"Nothing recorded yet - capture has no replay to save.");
-            CL_WARN("App", "save clip requested but the replay buffer had nothing");
-            break;
+        case WM_APP_COMMAND:
+            if (wp == kCommandOpen) open_library();
+            if (wp == kCommandClip) save_clip();
+            if (wp == kCommandExit) DestroyWindow(hwnd);
+            return 0;
         case WM_APP_SETTINGS_CHANGED:
-            UnregisterHotKey(hwnd, HOTKEY_SAVE_CLIP);
-            if (!g_settings.hotkeys.save_clip.empty()) {
-                if (auto hk = cliplite::parse_hotkey(g_settings.hotkeys.save_clip)) {
-                    g_hotkey_mods = hk->modifiers;
-                    g_hotkey_vk = hk->vk;
-                    RegisterHotKey(hwnd, HOTKEY_SAVE_CLIP, g_hotkey_mods, g_hotkey_vk);
-                }
-            }
-            cliplite::app::set_startup_enabled(g_settings.general.start_with_windows);
-            // Restart the recorder so replay length/fps/bitrate changes apply live.
-            stop_recorder();
-            start_recorder();
-            notify_user(L"Settings saved", L"ClipLite");
-            break;
-        case WM_TIMER: {
-            const auto app = g_detector.detect_foreground();
-            const auto sel = g_selector.update(app, GetTickCount64());
-            const std::string new_game = sel.active ? sel.game_name : std::string();
-            const std::string new_exe = sel.active ? sel.exe_name : std::string();
-            if (new_game != g_current_game) {
-                if (new_game.empty()) CL_INFO("App", "no game in foreground");
-                else CL_INFO("App", "detected game: " + new_game);
-            }
-            g_current_game = new_game;
-            g_current_exe = new_exe;
-            if (!g_current_exe.empty() && g_current_exe != g_last_reported_exe) {
-                g_last_reported_exe = g_current_exe;
-                if (g_library) g_library->notify_detected_game(g_current_exe);
-            }
-            {
-                std::lock_guard<std::mutex> lock(g_recorder_mutex);
-                if (g_recorder) g_recorder->set_game_name(g_current_game);
-            }
-
-            // Idle RAM saving + source selection: capture only when the
-            // foreground game is allow-listed (or desktop capture is on).
-            bool game_allowed = false;
-            if (!g_current_exe.empty()) {
-                const auto it = g_settings.games.find(g_current_exe);
-                game_allowed = it == g_settings.games.end() ? true : it->second.auto_capture;
-            }
-            const bool want_capture =
-                (game_allowed && g_settings.general.auto_capture) ||
-                g_settings.general.capture_desktop_idle;
-            static bool last_want = want_capture;
-            static uint64_t last_flip = GetTickCount64();
-            if (want_capture != last_want) {
-                last_want = want_capture;
-                last_flip = GetTickCount64();
-            }
-            const uint64_t now = GetTickCount64();
-            const bool running = g_recorder_thread.joinable();
-            if (want_capture && !running && now - last_flip > 2000) {
-                CL_INFO("App", "capture target present, starting recorder");
-                start_recorder();
-            } else if (!want_capture && running && now - last_flip > 5000) {
-                CL_INFO("App", "idle with no capture target, sleeping recorder");
-                stop_recorder();
-            }
-
-            // Legible state: hover tooltip always says what ClipLite is doing.
-            {
-                std::wstring tip;
-                if (g_recorder_thread.joinable()) {
-                    tip = L"ClipLite \u2014 Recording " +
-                          (g_current_game.empty()
-                               ? std::wstring(L"Desktop")
-                               : cliplite::util::utf8_to_wide(g_current_game));
-                } else {
-                    tip = L"ClipLite \u2014 Idle (waiting for a game)";
-                }
-                static std::wstring last_tip;
-                if (tip != last_tip) {
-                    last_tip = tip;
-                    g_tray.set_tip(tip);
-                }
-            }
-
-            // One teaching balloon per new app, ever (this session): explains
-            // the model (F8 saves the buffer) and where to opt out.
-            if (want_capture && !new_exe.empty()) {
-                static std::set<std::string> announced;
-                const bool known =
-                    g_settings.games.find(new_exe) != g_settings.games.end();
-                if (!known && !announced.count(new_exe)) {
-                    announced.insert(new_exe);
-                    notify_user(
-                        L"Recording " + cliplite::util::utf8_to_wide(new_game),
-                        L"Press F8 anytime to save the last 60 seconds. "
-                        L"Settings \u2192 Games can exclude this app.");
-                }
-            }
-
-            if (g_library && g_library->visible()) {
-                const std::string hk =
-                    cliplite::util::wide_to_utf8(
-                        [&] {
-                            wchar_t buf[32]{};
-                            MultiByteToWideChar(CP_UTF8, 0, g_settings.hotkeys.save_clip.c_str(),
-                                                -1, buf, 32);
-                            return std::wstring(buf);
-                        }());
-                g_library->push_status(g_recorder_thread.joinable(), g_current_game, hk);
-            }
-            break;
-        }
+            // While a new hotkey is typed, the old one must not catch the key.
+            if (wp == 1) UnregisterHotKey(hwnd, HOTKEY_SAVE_CLIP);
+            else if (wp == 2) apply_hotkey(), show_state();
+            // A clip starts or ends: much was needed for that moment only.
+            else if (wp == 3) g_recorder->trim_soon();
+            else apply_settings();
+            return 0;
+        case WM_APP_WINDOW_CLOSED:
+            // So can be everything that was needed for it.
+            if (!g_settings.general.close_to_tray) DestroyWindow(hwnd);
+            else g_recorder->trim_soon();
+            return 0;
+        case WM_TIMER:
+            if (wp == kTimer) watch_games();
+            return 0;
+        case WM_ENDSESSION:
+            // Windows ends the process right after this; finish a clip in progress.
+            if (wp) DestroyWindow(hwnd);
+            return 0;
         case WM_DESTROY:
-            KillTimer(hwnd, 1);
-            stop_recorder();
-            g_tray.remove();
+            KillTimer(hwnd, kTimer);
             UnregisterHotKey(hwnd, HOTKEY_SAVE_CLIP);
+            g_library.reset();
+            if (g_recorder) g_recorder->stop();
+            g_tray.remove();
             PostQuitMessage(0);
-            break;
+            return 0;
         default:
-            if (msg == g_wmTaskbarCreated) {
-                // Explorer restarted: recreate the tray icon.
-                g_tray.add(hwnd, WM_APP_TRAY, L"ClipLite");
+            if (msg == g_wmTaskbarCreated && g_recorder) {
+                // Explorer restarted, or it came up after us: (re)create the icon.
+                g_tray.add(hwnd, WM_APP_TRAY, L"ClipLite \u2014 " + state_text());
                 return 0;
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
     }
-    return 0;
 }
 
-bool register_window_class() {
+bool create_hidden_window() {
+    const std::wstring name = window_class_name();
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = WindowProc;
     wc.hInstance = g_hInst;
-    wc.lpszClassName = kWindowClassName;
-    return RegisterClassExW(&wc) != 0;
+    wc.lpszClassName = name.c_str();
+    if (!RegisterClassExW(&wc)) return false;
+    g_hwnd = CreateWindowExW(0, name.c_str(), L"ClipLite", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0,
+                             nullptr, nullptr, g_hInst, nullptr);
+    return g_hwnd != nullptr;
 }
 
 // Runs full init (COM, hidden window, hotkey, tray), reports each step to the
@@ -483,57 +427,23 @@ bool register_window_class() {
 // verification without leaving a stray tray icon behind.
 int run_selftest() {
     cliplite::log::init("cliplite_selftest.log");
-    CL_INFO("Selftest", "starting");
+    g_instance = L"Selftest";
     bool ok = true;
+    const auto step = [&](bool good, const char* what) {
+        if (good) CL_INFO("Selftest", std::string(what) + " ok");
+        else CL_ERROR("Selftest", std::string(what) + " failed");
+        ok = ok && good;
+    };
 
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (SUCCEEDED(hr)) {
-        CL_INFO("Selftest", "COM init ok");
-    } else {
-        CL_ERROR("Selftest", "COM init failed");
-        ok = false;
-    }
-
-    if (register_window_class()) {
-        CL_INFO("Selftest", "window class ok");
-    } else {
-        CL_ERROR("Selftest", "window class registration failed");
-        ok = false;
-    }
-
-    g_hwnd = CreateWindowExW(0, kWindowClassName, L"ClipLite", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0,
-                             nullptr, nullptr, g_hInst, nullptr);
-    if (g_hwnd) {
-        CL_INFO("Selftest", "hidden window created");
-    } else {
-        CL_ERROR("Selftest", "window creation failed");
-        ok = false;
-    }
-
-    if (g_hwnd && RegisterHotKey(g_hwnd, HOTKEY_SAVE_CLIP, 0, VK_F8)) {
-        CL_INFO("Selftest", "global hotkey F8 registered");
-    } else {
-        CL_ERROR("Selftest", "global hotkey registration failed");
-        ok = false;
-    }
-
-    if (g_hwnd && g_tray.add(g_hwnd, WM_APP_TRAY, L"ClipLite")) {
-        CL_INFO("Selftest", "tray icon added");
-    } else {
-        CL_ERROR("Selftest", "tray icon add failed");
-        ok = false;
-    }
-
-    if (g_hwnd && g_tray.notify(L"ClipLite", L"Selftest OK")) {
-        CL_INFO("Selftest", "balloon notification ok");
-    }
-
-    g_tray.remove();
-    if (g_hwnd) {
-        UnregisterHotKey(g_hwnd, HOTKEY_SAVE_CLIP);
-        DestroyWindow(g_hwnd);
-        g_hwnd = nullptr;
-    }
+    step(SUCCEEDED(hr), "COM init");
+    step(create_hidden_window(), "hidden window");
+    // F8 may belong to the ClipLite that is already running; that is fine.
+    const bool hotkey = g_hwnd && RegisterHotKey(g_hwnd, HOTKEY_SAVE_CLIP, MOD_NOREPEAT, VK_F8);
+    step(hotkey || GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED, "global hotkey");
+    step(g_hwnd && g_tray.add(g_hwnd, WM_APP_TRAY, L"ClipLite"), "tray icon");
+    step(g_tray.set_tip(L"ClipLite \u2014 selftest"), "tray text");
+    if (g_hwnd) DestroyWindow(g_hwnd);
     if (SUCCEEDED(hr)) CoUninitialize();
 
     CL_INFO("Selftest", ok ? "PASS" : "FAIL");
@@ -541,91 +451,65 @@ int run_selftest() {
     return ok ? 0 : 1;
 }
 
-// Creates the library window, refreshes the clip list from the real clip dir,
-// reports the count, and tears down. Verifies the UI construction path.
+// Creates the library window, lists the real clip folder, reports the count, and
+// tears down. Verifies the UI construction path.
 int run_library_selftest() {
     cliplite::log::init("cliplite_library_selftest.log");
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-
     auto lib = std::make_unique<cliplite::ui::LibraryWindow>();
-    const bool ok = lib->create(g_hInst, default_clip_dir());
+    const bool ok = lib->create(g_hInst, clip_dir());
     if (ok) {
-        lib->refresh_clips();
+        lib->scan_now();
         CL_INFO("Selftest", "library window created, clips=" + std::to_string(lib->clip_count()));
     } else {
         CL_ERROR("Selftest", "library window creation failed");
     }
     lib.reset();
-
     CoUninitialize();
     cliplite::log::shutdown();
     return ok ? 0 : 1;
 }
 
-int run_normal(bool open_library_on_start) {
-    // Single instance: two recorders fighting over desktop duplication cause
-    // DXGI access-denied storms and doubled encoder churn.
-    const HANDLE single_instance =
-        CreateMutexW(nullptr, TRUE, L"Local\\ClipLiteSingleInstance");
+int run_normal(WPARAM command) {
+    // One ClipLite at a time: a second start hands its wish to the first.
+    const HANDLE single_instance = CreateMutexW(
+        nullptr, TRUE, (L"Local\\ClipLiteSingleInstance" + g_instance).c_str());
     if (!single_instance || GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (single_instance) CloseHandle(single_instance);
-        MessageBoxW(nullptr, L"ClipLite is already running (check the system tray).",
-                    L"ClipLite", MB_OK | MB_ICONINFORMATION);
-        return 0;
-    }
-
-    cliplite::log::init(w2u8(env_or(L"LOCALAPPDATA", L"C:\\Temp") + L"\\ClipLite\\logs\\cliplite.log"));
-
-    g_settings = cliplite::Settings::defaults();
-    if (g_settings.load(settings_path())) {
-        CL_INFO("App", "settings loaded");
-    }
-    if (!g_settings.hotkeys.save_clip.empty()) {
-        if (auto hk = cliplite::parse_hotkey(g_settings.hotkeys.save_clip)) {
-            g_hotkey_mods = hk->modifiers;
-            g_hotkey_vk = hk->vk;
-        } else {
-            CL_WARN("App", "could not parse save-clip hotkey; defaulting to F8");
+        HWND other = nullptr;
+        for (int i = 0; i < 50 && !other; ++i) {  // it may just be starting
+            other = FindWindowW(window_class_name().c_str(), nullptr);
+            if (!other) Sleep(100);
         }
-    } else {
-        CL_INFO("App", "save-clip hotkey unbound in settings");
+        if (other) {
+            DWORD pid = 0;
+            GetWindowThreadProcessId(other, &pid);
+            AllowSetForegroundWindow(pid);
+            PostMessageW(other, WM_APP_COMMAND, command ? command : kCommandOpen, 0);
+        }
+        if (single_instance) CloseHandle(single_instance);
+        return other ? 0 : 1;
     }
-    cliplite::app::set_startup_enabled(g_settings.general.start_with_windows);
+    if (command == kCommandExit || command == kCommandClip) return 1;  // nobody to tell
+
+    cliplite::log::init(wide_to_utf8(data_dir() + L"\\logs\\cliplite.log"));
+    g_settings = cliplite::Settings::defaults();
+    if (g_settings.load(settings_path())) CL_INFO("App", "settings loaded");
 
     const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (FAILED(hr)) {
-        CL_ERROR("App", "COM init failed");
+    if (FAILED(hr) || !create_hidden_window()) {
+        CL_ERROR("App", "startup failed");
+        MessageBoxW(nullptr, L"ClipLite could not start.", L"ClipLite", MB_OK | MB_ICONERROR);
         return 1;
     }
-
-    if (!register_window_class()) {
-        CL_ERROR("App", "window class registration failed");
-        CoUninitialize();
-        return 1;
-    }
-
-    g_hwnd = CreateWindowExW(0, kWindowClassName, L"ClipLite", WS_OVERLAPPEDWINDOW, 0, 0, 0, 0,
-                             nullptr, nullptr, g_hInst, nullptr);
-    if (!g_hwnd) {
-        CL_ERROR("App", "window creation failed");
-        CoUninitialize();
-        return 1;
-    }
-
-    if (!RegisterHotKey(g_hwnd, HOTKEY_SAVE_CLIP, g_hotkey_mods, g_hotkey_vk)) {
-        CL_WARN("App", "failed to register save-clip hotkey (already in use?)");
-    }
+    g_recorder = std::make_unique<cliplite::app::RecorderService>(g_hwnd, WM_APP_RECORDER);
+    g_selector.set_focus_timeout(g_settings.general.game_focus_timeout_sec * 1000);
     g_tray.add(g_hwnd, WM_APP_TRAY, L"ClipLite");
-
-    SetTimer(g_hwnd, 1, 1000, nullptr);
-    // Recorder starts on demand (allow-listed game detected or desktop capture on).
-    if ((g_settings.general.auto_capture && !g_settings.games.empty()) ||
-        g_settings.general.capture_desktop_idle || g_current_exe.empty() == false) {
-        start_recorder();
-    } else {
-        CL_INFO("App", "starting idle: recorder asleep until a game is detected");
-    }
-    if (open_library_on_start) open_library();
+    apply_hotkey();
+    apply_autostart();
+    if (g_settings.general.capture_desktop_idle) g_recorder->start(recorder_config());
+    SetTimer(g_hwnd, kTimer, 1000, nullptr);
+    show_state();
+    if (command == kCommandOpen) open_library();
     CL_INFO("App", "ClipLite running in tray");
 
     MSG msg{};
@@ -633,7 +517,7 @@ int run_normal(bool open_library_on_start) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-
+    g_recorder.reset();
     CoUninitialize();
     CL_INFO("App", "ClipLite exiting");
     cliplite::log::shutdown();
@@ -644,33 +528,33 @@ int run_normal(bool open_library_on_start) {
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     g_hInst = hInstance;
-    bool open_library_on_start = false;
-
+    WPARAM command = 0;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv) {
-        for (int i = 1; i < argc; ++i) {
-            if (_wcsicmp(argv[i], L"--selftest") == 0) {
-                LocalFree(argv);
-                return run_selftest();
-            }
-            if (_wcsicmp(argv[i], L"--library-selftest") == 0) {
-                LocalFree(argv);
-                return run_library_selftest();
-            }
-            if (_wcsicmp(argv[i], L"--open") == 0 || _wcsicmp(argv[i], L"--library") == 0) {
-                open_library_on_start = true;
-                continue;
-            }
-            if (_wcsicmp(argv[i], L"--version") == 0 || _wcsicmp(argv[i], L"-v") == 0) {
-                AttachConsole(ATTACH_PARENT_PROCESS);
-                console_write(L"ClipLite 0.1.0\n");
-                LocalFree(argv);
-                return 0;
-            }
-        }
-        LocalFree(argv);
+    enum class Mode { kNormal, kSelftest, kLibrarySelftest, kVersion } mode = Mode::kNormal;
+    for (int i = 1; argv && i < argc; ++i) {
+        const auto is = [&](const wchar_t* name) { return _wcsicmp(argv[i], name) == 0; };
+        if (is(L"--selftest")) mode = Mode::kSelftest;
+        else if (is(L"--library-selftest")) mode = Mode::kLibrarySelftest;
+        else if (is(L"--version") || is(L"-v")) mode = Mode::kVersion;
+        else if (is(L"--open") || is(L"--library")) command = kCommandOpen;
+        else if (is(L"--clip")) command = kCommandClip;
+        else if (is(L"--exit")) command = kCommandExit;
+        else if (is(L"--test-instance")) g_instance = L"Test";
     }
+    if (argv) LocalFree(argv);
 
-    return run_normal(open_library_on_start);
+    switch (mode) {
+        case Mode::kSelftest:
+            return run_selftest();
+        case Mode::kLibrarySelftest:
+            return run_library_selftest();
+        case Mode::kVersion:
+            AttachConsole(ATTACH_PARENT_PROCESS);
+            console_write(L"ClipLite 0.1.0\n");
+            return 0;
+        case Mode::kNormal:
+            break;
+    }
+    return run_normal(command);
 }

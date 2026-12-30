@@ -24,6 +24,7 @@ bool TrayIcon::add(HWND hwnd, UINT callback_message, const std::wstring& tip) {
 
     if (!Shell_NotifyIconW(NIM_ADD, &nid)) return false;
     added_ = true;
+    tip_ = tip;
     return true;
 }
 
@@ -39,6 +40,8 @@ void TrayIcon::remove() {
 
 bool TrayIcon::set_tip(const std::wstring& tip) {
     if (!added_) return false;
+    if (tip == tip_) return true;
+    tip_ = tip;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd_;

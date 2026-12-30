@@ -18,6 +18,7 @@
 #include "cliplite/library/thumbnails.h"
 #include "cliplite/library/video_edit.h"
 #include "cliplite/log.h"
+#include "cliplite/replay/clip_remux.h"
 
 namespace {
 
@@ -58,8 +59,9 @@ int main() {
 
     std::printf("scan + game derivation\n");
     {
-        const wchar_t* names[] = {L"Minecraft_2026-08-21_22-00-00.mp4",
-                                  L"Valorant_2026-08-20_10-00-00.mp4",
+        const wchar_t* names[] = {L"Zulu_Game_2026-08-20_10-00-00.mp4",
+                                  L"Game_Name_2026-08-22_10-00-00-123 (1).mp4",
+                                  L"Alpha_2026-08-21_10-00-00.mp4",
                                   L"Desktop_2026-08-19_09-00-00.mp4"};
         for (const wchar_t* n : names) {
             std::ofstream f(dir + L"\\" + n, std::ios::binary);
@@ -68,10 +70,17 @@ int main() {
 
         cliplite::library::ClipLibrary lib;
         lib.scan(dir);
-        check(lib.size() == 3, "scanned 3 clips");
-        check(lib.clips()[0].game == "Minecraft", "newest first = Minecraft");
-        check(lib.clips()[1].game == "Valorant", "second = Valorant");
-        check(lib.clips()[2].game == "Desktop", "third = Desktop");
+        check(lib.size() == 4, "scanned 4 clips");
+        check(lib.clips()[0].game == "Game_Name", "newest clip keeps underscores in game name");
+        check(lib.clips()[0].date_label == "Aug 22 10:00", "millisecond filename parses date");
+        check(lib.clips()[1].game == "Alpha", "sort follows timestamp instead of game name");
+        check(lib.clips()[2].game == "Zulu_Game", "legacy timestamp keeps game underscores");
+        check(lib.clips()[3].game == "Desktop", "oldest clip sorts last");
+
+        const auto invalid = cliplite::library::parse_clip_filename(
+            L"My_Game_2026-13-99_25-61-61.mp4");
+        check(invalid.game == "My_Game_2026-13-99_25-61-61",
+              "invalid timestamp falls back safely without month indexing");
     }
 
     std::printf("duration probing\n");
@@ -84,16 +93,27 @@ int main() {
         cfg.fps_num = 30;
         cfg.fps_den = 1;
         cfg.video_bitrate_bps = 500'000;
-        cfg.audio_enabled = false;
+        cfg.audio_enabled = true;
         if (!enc.start(out, cfg)) {
             check(false, "encoder start");
         } else {
             const uint32_t w = cfg.width, h = cfg.height;
             std::vector<uint8_t> nv12(static_cast<size_t>(w) * h * 3 / 2);
             const int64_t frame_dur = 10'000'000LL / 30;
+            const uint32_t audio_frames = cfg.sample_rate / 30;
+            std::vector<float> pcm(static_cast<size_t>(audio_frames) * cfg.channels);
             for (uint32_t f = 0; f < 30; ++f) {
                 fill_nv12(nv12, w, h, f);
-                enc.push_video_frame(nv12.data(), w, static_cast<int64_t>(f) * frame_dur);
+                const int64_t timestamp = static_cast<int64_t>(f) * frame_dur;
+                enc.push_video_frame(nv12.data(), w, timestamp);
+                for (uint32_t i = 0; i < audio_frames; ++i) {
+                    const float sample = 0.05f * std::sin(
+                        6.2831853f * 440.0f * static_cast<float>(f * audio_frames + i) /
+                        cfg.sample_rate);
+                    for (uint16_t channel = 0; channel < cfg.channels; ++channel)
+                        pcm[static_cast<size_t>(i) * cfg.channels + channel] = sample;
+                }
+                enc.push_audio_frames(pcm.data(), audio_frames, timestamp);
             }
             check(enc.finish(), "encoder finish");
 
@@ -111,6 +131,34 @@ int main() {
             } else {
                 check(false, "thumbnail generated");
             }
+        }
+    }
+
+    std::printf("multi-segment remux duration\n");
+    {
+        const std::wstring src = dir + L"\\probe_test.mp4";
+        const std::wstring head = dir + L"\\remux_head.mp4";
+        const std::wstring dst = dir + L"\\remux_two_windows.mp4";
+        const std::wstring unsafe = dir + L"\\unsafe_mid_gop_trim.mp4";
+        const bool rejected_mid_gop = !cliplite::replay::remux_mp4s(
+            {{src, 200, 400}}, unsafe);
+        DeleteFileW(unsafe.c_str());
+        check(rejected_mid_gop, "compressed remux rejects a mid-GOP head trim");
+        cliplite::library::EditOptions trim;
+        trim.start_ms = 200;
+        trim.end_ms = 600;
+        const bool prepared = cliplite::library::edit_video(src, head, trim, nullptr);
+        const std::vector<cliplite::replay::RemuxInput> inputs = {
+            {head, 0, 400}, {src, 0, 600}};
+        if (prepared && cliplite::replay::remux_mp4s(inputs, dst)) {
+            const int64_t d = cliplite::library::ClipLibrary::probe_duration_ms(dst);
+            std::printf("  remuxed duration = %lld ms\n", static_cast<long long>(d));
+            check(d >= 980 && d <= 1050, "segment windows sum to ~1000ms");
+            HBITMAP thumb = cliplite::library::generate_thumbnail(dst, 64, 36);
+            check(thumb != nullptr, "remuxed clip decodes");
+            if (thumb) DeleteObject(thumb);
+        } else {
+            check(false, "trimmed-head multi-segment remux succeeded");
         }
     }
 
@@ -172,7 +220,11 @@ int main() {
         }
     }
 
-    std::filesystem::remove_all(dir, ec);
+    if (g_failures == 0) {
+        std::filesystem::remove_all(dir, ec);
+    } else {
+        std::printf("test artifacts kept at %ls\n", dir.c_str());
+    }
 
     std::printf(g_failures == 0 ? "LIBRARY SELFTEST PASS\n" : "LIBRARY SELFTEST FAIL (%d)\n",
                 g_failures);

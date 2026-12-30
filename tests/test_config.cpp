@@ -94,3 +94,26 @@ TEST(config_bool_parsing_variants) {
     std::error_code ec;
     std::filesystem::remove(p, ec);
 }
+
+TEST(config_load_repairs_nonsense) {
+    const std::string p = temp_path();
+    {
+        std::ofstream out(p);
+        out << "[recording]\nfps=-5\nbitrate_mbps=99999\nreplay_duration_sec=0\ndisplay_index=-3\n";
+    }
+    Settings s;
+    CHECK(s.load(p));
+    CHECK_EQ(s.recording.fps, 1);
+    CHECK_EQ(s.recording.bitrate_mbps, 200);
+    CHECK_EQ(s.recording.replay_duration_sec, 5);
+    CHECK_EQ(s.recording.display_index, 0);
+    // Saving replaces the file and leaves nothing beside it.
+    CHECK(s.save(p));
+    CHECK(!std::filesystem::exists(p + ".new"));
+    std::error_code ec;
+    std::filesystem::remove(p, ec);
+}
+
+TEST(config_failed_save_is_reported) {
+    CHECK(!Settings::defaults().save("Z:/no/such/folder/settings.ini"));
+}

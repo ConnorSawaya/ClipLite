@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 #include "cliplite/log.h"
@@ -74,6 +75,13 @@ bool MediaFoundationEncoder::start(const std::wstring& path, const EncoderConfig
         CL_INFO("Encoder", "using software H.264 encoder");
         return true;
     }
+    writer_.Reset();
+    pt_reader_.Reset();
+    pt_active_ = false;
+    if (mf_initialized_) {
+        mf_drop_reference();
+        mf_initialized_ = false;
+    }
     CL_ERROR("Encoder", "software encoder path also failed");
     return false;
 }
@@ -105,12 +113,26 @@ bool MediaFoundationEncoder::start(const std::wstring& path, const EncoderConfig
         CL_INFO("Encoder", "using software H.264 encoder + audio passthrough");
         return true;
     }
+    writer_.Reset();
+    pt_reader_.Reset();
+    pt_active_ = false;
+    if (mf_initialized_) {
+        mf_drop_reference();
+        mf_initialized_ = false;
+    }
     CL_ERROR("Encoder", "software encoder path also failed");
     return false;
 }
 
 bool MediaFoundationEncoder::start_internal(const std::wstring& path, bool use_hardware,
                                             const AudioPassthrough* audio) {
+    pt_base_ = -1;
+    pt_seek_ = 0;
+    pt_end_ = -1;
+    pt_src_audio_idx_ = -1;
+    pt_out_stream_ = 0;
+    pt_active_ = false;
+    pt_failed_ = false;
     if (!mf_hold_reference()) return false;
     mf_initialized_ = true;
 
@@ -204,23 +226,33 @@ bool MediaFoundationEncoder::start_internal(const std::wstring& path, bool use_h
         // Compressed audio passthrough from the source file.
         hr = MFCreateSourceReaderFromURL(audio->input.c_str(), nullptr, &pt_reader_);
         if (FAILED(hr)) {
-            CL_WARN("Encoder", "passthrough reader open failed, continuing video-only");
+            CL_WARN("Encoder", "passthrough reader open failed");
+            pt_failed_ = true;
             pt_reader_.Reset();
         } else {
             for (DWORD i = 0; i < 4; ++i) {
                 Microsoft::WRL::ComPtr<IMFMediaType> nat;
                 if (FAILED(pt_reader_->GetNativeMediaType(i, 0, &nat))) break;
                 GUID major{};
-                nat->GetGUID(MF_MT_MAJOR_TYPE, &major);
+                hr = nat->GetGUID(MF_MT_MAJOR_TYPE, &major);
+                if (FAILED(hr)) {
+                    pt_failed_ = true;
+                    break;
+                }
                 if (major != MFMediaType_Audio) continue;
                 pt_src_audio_idx_ = static_cast<int>(i);
-                if (SUCCEEDED(writer_->AddStream(nat.Get(), &pt_out_stream_)) &&
-                    SUCCEEDED(writer_->SetInputMediaType(pt_out_stream_, nat.Get(), nullptr))) {
-                    pt_reader_->SetCurrentMediaType(i, nullptr, nat.Get());
+                hr = writer_->AddStream(nat.Get(), &pt_out_stream_);
+                if (SUCCEEDED(hr))
+                    hr = writer_->SetInputMediaType(pt_out_stream_, nat.Get(), nullptr);
+                if (SUCCEEDED(hr)) hr = pt_reader_->SetCurrentMediaType(i, nullptr, nat.Get());
+                if (SUCCEEDED(hr)) {
                     pt_active_ = true;
                     pt_seek_ = audio->start_hns;
+                    pt_end_ = audio->end_hns;
+                    pt_base_ = pt_seek_;
                 } else {
-                    CL_WARN("Encoder", "passthrough stream setup failed");
+                    CL_WARN("Encoder", "passthrough stream setup failed (hr=" + hr_hex(hr) + ")");
+                    pt_failed_ = true;
                     pt_reader_.Reset();
                     pt_src_audio_idx_ = -1;
                 }
@@ -231,8 +263,13 @@ bool MediaFoundationEncoder::start_internal(const std::wstring& path, bool use_h
                 PropVariantInit(&pos);
                 pos.vt = VT_I8;
                 pos.hVal.QuadPart = audio->start_hns;
-                pt_reader_->SetCurrentPosition(GUID_NULL, pos);
+                hr = pt_reader_->SetCurrentPosition(GUID_NULL, pos);
                 PropVariantClear(&pos);
+                if (FAILED(hr)) {
+                    CL_WARN("Encoder", "passthrough seek failed (hr=" + hr_hex(hr) + ")");
+                    pt_active_ = false;
+                    pt_failed_ = true;
+                }
             }
         }
     }
@@ -249,10 +286,15 @@ bool MediaFoundationEncoder::start_internal(const std::wstring& path, bool use_h
 
 bool MediaFoundationEncoder::push_video_frame(const uint8_t* nv12, uint32_t stride,
                                               int64_t time_100ns) {
-    if (!running_) return false;
+    if (!running_ || !nv12 || cfg_.fps_num == 0 || cfg_.fps_den == 0) return false;
     const uint32_t w = cfg_.width;
     const uint32_t h = cfg_.height;
-    const uint32_t buf_size = w * h * 3 / 2;
+    if (w == 0 || h == 0 || (w & 1u) != 0 || (h & 1u) != 0 || stride < w) return false;
+    const uint64_t pixels = static_cast<uint64_t>(w) * h;
+    if (pixels > static_cast<uint64_t>(std::numeric_limits<DWORD>::max()) * 2 / 3)
+        return false;
+    const uint64_t buf_size64 = pixels + pixels / 2;
+    const DWORD buf_size = static_cast<DWORD>(buf_size64);
 
     Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
     HRESULT hr = MFCreateMemoryBuffer(buf_size, &buf);
@@ -274,24 +316,29 @@ bool MediaFoundationEncoder::push_video_frame(const uint8_t* nv12, uint32_t stri
         std::memcpy(uv_dst + static_cast<size_t>(row) * w,
                     uv_src + static_cast<size_t>(row) * stride, w);
     }
-    buf->Unlock();
-    buf->SetCurrentLength(buf_size);
+    hr = buf->Unlock();
+    if (FAILED(hr)) return false;
+    hr = buf->SetCurrentLength(buf_size);
+    if (FAILED(hr)) return false;
 
     Microsoft::WRL::ComPtr<IMFSample> sample;
     hr = MFCreateSample(&sample);
-    if (SUCCEEDED(hr)) {
-        sample->AddBuffer(buf.Get());
-        sample->SetSampleTime(time_100ns);
-        sample->SetSampleDuration(10'000'000LL * cfg_.fps_den / cfg_.fps_num);
-        hr = writer_->WriteSample(video_stream_, sample.Get());
-    }
+    if (SUCCEEDED(hr)) hr = sample->AddBuffer(buf.Get());
+    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(time_100ns);
+    if (SUCCEEDED(hr))
+        hr = sample->SetSampleDuration(10'000'000LL * cfg_.fps_den / cfg_.fps_num);
+    if (SUCCEEDED(hr)) hr = writer_->WriteSample(video_stream_, sample.Get());
     return SUCCEEDED(hr);
 }
 
 bool MediaFoundationEncoder::push_audio_frames(const float* pcm, uint32_t frame_count,
                                                int64_t time_100ns) {
-    if (!running_ || !cfg_.audio_enabled) return true;
-    const uint32_t bytes = frame_count * cfg_.channels * sizeof(float);
+    if (!running_) return false;
+    if (!cfg_.audio_enabled) return true;
+    if (!pcm || frame_count == 0 || cfg_.channels == 0 || cfg_.sample_rate == 0) return false;
+    const uint64_t bytes64 = static_cast<uint64_t>(frame_count) * cfg_.channels * sizeof(float);
+    if (bytes64 > std::numeric_limits<DWORD>::max()) return false;
+    const DWORD bytes = static_cast<DWORD>(bytes64);
 
     Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
     HRESULT hr = MFCreateMemoryBuffer(bytes, &buf);
@@ -301,18 +348,19 @@ bool MediaFoundationEncoder::push_audio_frames(const float* pcm, uint32_t frame_
     hr = buf->Lock(&dst, nullptr, nullptr);
     if (FAILED(hr)) return false;
     std::memcpy(dst, pcm, bytes);
-    buf->Unlock();
-    buf->SetCurrentLength(bytes);
+    hr = buf->Unlock();
+    if (FAILED(hr)) return false;
+    hr = buf->SetCurrentLength(bytes);
+    if (FAILED(hr)) return false;
 
     Microsoft::WRL::ComPtr<IMFSample> sample;
     hr = MFCreateSample(&sample);
-    if (SUCCEEDED(hr)) {
-        sample->AddBuffer(buf.Get());
-        sample->SetSampleTime(time_100ns);
-        sample->SetSampleDuration(
+    if (SUCCEEDED(hr)) hr = sample->AddBuffer(buf.Get());
+    if (SUCCEEDED(hr)) hr = sample->SetSampleTime(time_100ns);
+    if (SUCCEEDED(hr))
+        hr = sample->SetSampleDuration(
             static_cast<LONGLONG>(frame_count) * 10'000'000LL / cfg_.sample_rate);
-        hr = writer_->WriteSample(audio_stream_, sample.Get());
-    }
+    if (SUCCEEDED(hr)) hr = writer_->WriteSample(audio_stream_, sample.Get());
     return SUCCEEDED(hr);
 }
 
@@ -325,7 +373,9 @@ void MediaFoundationEncoder::pump_audio_until(int64_t video_time_100ns) {
         HRESULT hr = pt_reader_->ReadSample(static_cast<DWORD>(pt_src_audio_idx_), 0, nullptr,
                                             &flags, &ts, &sample);
         if (FAILED(hr)) {
+            CL_ERROR("Encoder", "passthrough ReadSample failed (hr=" + hr_hex(hr) + ")");
             pt_active_ = false;
+            pt_failed_ = true;
             return;
         }
         if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
@@ -333,10 +383,25 @@ void MediaFoundationEncoder::pump_audio_until(int64_t video_time_100ns) {
             return;
         }
         if (!sample || (flags & MF_SOURCE_READERF_STREAMTICK)) continue;
-        if (ts > video_time_100ns + pt_seek_) break;  // not due yet
-        if (pt_base_ < 0) pt_base_ = ts;
-        sample->SetSampleTime(ts - pt_base_);
-        writer_->WriteSample(pt_out_stream_, sample.Get());
+        if (ts < pt_seek_) continue;  // discard seek pre-roll
+        if (pt_end_ >= 0 && ts >= pt_end_) {
+            pt_active_ = false;
+            return;
+        }
+        const int64_t max_time = std::numeric_limits<int64_t>::max();
+        const int64_t source_limit = pt_seek_ > 0 && video_time_100ns > max_time - pt_seek_
+                                         ? max_time
+                                         : video_time_100ns + pt_seek_;
+        if (ts > source_limit) break;  // not due yet
+        if (pt_base_ < 0) pt_base_ = pt_seek_;
+        HRESULT write_hr = sample->SetSampleTime(ts - pt_base_);
+        if (SUCCEEDED(write_hr)) write_hr = writer_->WriteSample(pt_out_stream_, sample.Get());
+        if (FAILED(write_hr)) {
+            CL_ERROR("Encoder", "passthrough WriteSample failed (hr=" + hr_hex(write_hr) + ")");
+            pt_active_ = false;
+            pt_failed_ = true;
+            return;
+        }
     }
 }
 
@@ -355,7 +420,7 @@ bool MediaFoundationEncoder::finish() {
         CL_ERROR("Encoder", "Finalize failed (hr=" + hr_hex(hr) + ")");
         return false;
     }
-    return true;
+    return !pt_failed_;
 }
 
 void MediaFoundationEncoder::abort() {
@@ -363,6 +428,7 @@ void MediaFoundationEncoder::abort() {
     writer_.Reset();
     pt_reader_.Reset();
     pt_active_ = false;
+    pt_failed_ = false;
     running_ = false;
     if (mf_initialized_) {
         mf_drop_reference();

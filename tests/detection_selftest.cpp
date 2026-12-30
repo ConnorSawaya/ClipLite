@@ -64,6 +64,13 @@ int main() {
     check_eq(cliplite::detection::classify_process(
                  "foo.exe", "c:\\steam\\steamapps\\common\\foo\\foo.exe", L"Foo", false),
              ProcessClass::Game, "steamapps\\common path -> Game");
+    check_eq(cliplite::detection::classify_process(
+                 "foo.exe", "d:\\epic games\\foo\\foo.exe", L"Foo", false),
+             ProcessClass::Game, "Epic Games path -> Game");
+    check_eq(cliplite::detection::classify_process("chrome.exe", "", L"A video", true),
+             ProcessClass::Unknown, "fullscreen browser -> not a game");
+    check_eq(cliplite::detection::classify_process("snippingtool.exe", "", L"Overlay", true),
+             ProcessClass::Unknown, "fullscreen Snipping Tool -> not a game");
     check_eq(cliplite::detection::classify_process("foo.exe", "", L"Some App", true),
              ProcessClass::Game, "fullscreen unknown -> Game");
 

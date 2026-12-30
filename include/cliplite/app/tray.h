@@ -32,6 +32,7 @@ private:
     HWND hwnd_ = nullptr;
     UINT callback_ = 0;
     bool added_ = false;
+    std::wstring tip_;
 };
 
 }  // namespace cliplite::app

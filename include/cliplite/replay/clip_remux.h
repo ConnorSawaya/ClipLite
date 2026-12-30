@@ -1,18 +1,22 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace cliplite::replay {
 
-// Concatenates H.264 + AAC MP4 files into a single MP4 without re-encoding
-// (remux via Media Foundation source reader -> sink writer, compressed
-// passthrough). Sample timestamps are rebased to be continuous across inputs.
-// head_trim_ms drops that much wall-clock time from the start of inputs[0];
-// tail_trim_ms drops that much from the end of inputs.back(). Both are
-// best-effort (keyframe/wall-vs-media slop may leave <100ms error) but bound
-// the previous +segment_ms over-capture to sub-second.
-bool remux_mp4s(const std::vector<std::wstring>& inputs, const std::wstring& output,
-                int64_t head_trim_ms = 0, int64_t tail_trim_ms = 0);
+struct RemuxInput {
+    std::wstring path;
+    int64_t trim_start_ms = 0;
+    int64_t duration_ms = 0;
+};
+
+// Remuxes already-encoded segments into one clip without re-encoding. Each
+// segment contributes its selected source window, and offsets advance by the
+// requested durations so sample padding cannot accumulate across segments.
+// A nonzero trim_start_ms must land on a clean H.264 point; callers must
+// re-encode a mid-GOP head window before passing it here.
+bool remux_mp4s(const std::vector<RemuxInput>& inputs, const std::wstring& output);
 
 }  // namespace cliplite::replay

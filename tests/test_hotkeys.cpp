@@ -39,3 +39,14 @@ TEST(hotkey_conflict_detection) {
     CHECK(*a == *b);
     CHECK(*a != *c);
 }
+
+TEST(hotkey_every_key_the_settings_page_offers_works) {
+    for (const char* name :
+         {"PageUp", "PgDn", "Ctrl+ArrowUp", "Alt+Left", "Num5", "NumAdd", "Ctrl+Minus", "Pause",
+          "ScrollLock", "Ctrl+Shift+Backquote", "Alt+Slash", "Insert", "PrintScreen", "F24"}) {
+        const auto hk = parse_hotkey(name);
+        CHECK(hk.has_value());
+        // and survives being written to the settings file
+        if (hk) CHECK(parse_hotkey(to_string(*hk)) == hk);
+    }
+}
