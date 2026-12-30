@@ -3,7 +3,9 @@
 #include <mferror.h>
 #include <propvarutil.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <limits>
 
 #include "cliplite/log.h"
 
@@ -22,8 +24,14 @@ std::string hr_hex(HRESULT hr) {
 HRESULT VideoPlayer::start_session(const int64_t* seek_ms) {
     PROPVARIANT var;
     PropVariantInit(&var);
-    if (seek_ms) InitPropVariantFromInt64(*seek_ms * 10000, &var);
-    const HRESULT hr = session_->Start(nullptr, &var);
+    HRESULT hr = S_OK;
+    if (seek_ms) {
+        int64_t target_ms = std::max<int64_t>(0, *seek_ms);
+        if (duration_ms_ > 0) target_ms = std::min(target_ms, duration_ms_);
+        target_ms = std::min(target_ms, std::numeric_limits<int64_t>::max() / 10'000);
+        hr = InitPropVariantFromInt64(target_ms * 10'000, &var);
+    }
+    if (SUCCEEDED(hr)) hr = session_->Start(nullptr, &var);
     PropVariantClear(&var);
     return hr;
 }
@@ -33,15 +41,22 @@ VideoPlayer::~VideoPlayer() {
 }
 
 bool VideoPlayer::open(HWND video_hwnd, const std::wstring& url) {
-    if (session_) close();
+    if (session_ || mf_initialized_) close();
     hwnd_ = video_hwnd;
     current_path_ = url;
     duration_ms_ = 0;
     ended_ = false;
+    auto fail_open = [this]() {
+        close();
+        duration_ms_ = 0;
+        return false;
+    };
 
     HRESULT hr = MFStartup(MF_VERSION);
     if (FAILED(hr)) {
         CL_ERROR("Player", "MFStartup failed (hr=" + hr_hex(hr) + ")");
+        current_path_.clear();
+        hwnd_ = nullptr;
         return false;
     }
     mf_initialized_ = true;
@@ -49,12 +64,12 @@ bool VideoPlayer::open(HWND video_hwnd, const std::wstring& url) {
     hr = MFCreateMediaSession(nullptr, &session_);
     if (FAILED(hr)) {
         CL_ERROR("Player", "MFCreateMediaSession failed (hr=" + hr_hex(hr) + ")");
-        return false;
+        return fail_open();
     }
 
     Microsoft::WRL::ComPtr<IMFSourceResolver> resolver;
     hr = MFCreateSourceResolver(&resolver);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return fail_open();
 
     MF_OBJECT_TYPE obj_type = MF_OBJECT_INVALID;
     Microsoft::WRL::ComPtr<IUnknown> source_unk;
@@ -62,35 +77,43 @@ bool VideoPlayer::open(HWND video_hwnd, const std::wstring& url) {
                                        &source_unk);
     if (FAILED(hr)) {
         CL_ERROR("Player", "CreateObjectFromURL failed (hr=" + hr_hex(hr) + ")");
-        return false;
+        return fail_open();
     }
 
     Microsoft::WRL::ComPtr<IMFMediaSource> source;
     hr = source_unk.As(&source);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return fail_open();
 
     Microsoft::WRL::ComPtr<IMFPresentationDescriptor> pd;
     hr = source->CreatePresentationDescriptor(&pd);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return fail_open();
     UINT64 dur100ns = 0;
-    if (SUCCEEDED(pd->GetUINT64(MF_PD_DURATION, &dur100ns))) duration_ms_ = dur100ns / 10000;
+    if (SUCCEEDED(pd->GetUINT64(MF_PD_DURATION, &dur100ns))) {
+        const UINT64 max_duration_hns =
+            static_cast<UINT64>(std::numeric_limits<int64_t>::max());
+        duration_ms_ = static_cast<int64_t>(
+            std::min(dur100ns, max_duration_hns) / 10'000ULL);
+    }
 
     Microsoft::WRL::ComPtr<IMFTopology> topology;
     hr = MFCreateTopology(&topology);
-    if (FAILED(hr)) return false;
+    if (FAILED(hr)) return fail_open();
 
     DWORD count = 0;
-    pd->GetStreamDescriptorCount(&count);
+    hr = pd->GetStreamDescriptorCount(&count);
+    if (FAILED(hr)) return fail_open();
+    DWORD connected_streams = 0;
     for (DWORD i = 0; i < count; ++i) {
         BOOL selected = FALSE;
         Microsoft::WRL::ComPtr<IMFStreamDescriptor> sd;
         hr = pd->GetStreamDescriptorByIndex(i, &selected, &sd);
-        if (FAILED(hr) || !selected) continue;
+        if (FAILED(hr)) return fail_open();
+        if (!selected) continue;
 
         Microsoft::WRL::ComPtr<IMFMediaTypeHandler> handler;
-        if (FAILED(sd->GetMediaTypeHandler(&handler))) continue;
+        if (FAILED(sd->GetMediaTypeHandler(&handler))) return fail_open();
         GUID major{};
-        if (FAILED(handler->GetMajorType(&major))) continue;
+        if (FAILED(handler->GetMajorType(&major))) return fail_open();
 
         Microsoft::WRL::ComPtr<IMFActivate> activate;
         if (major == MFMediaType_Video) {
@@ -100,27 +123,36 @@ bool VideoPlayer::open(HWND video_hwnd, const std::wstring& url) {
         } else {
             continue;
         }
-        if (FAILED(hr)) continue;
+        if (FAILED(hr)) return fail_open();
 
         Microsoft::WRL::ComPtr<IMFTopologyNode> src_node;
-        MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &src_node);
-        src_node->SetUnknown(MF_TOPONODE_SOURCE, source.Get());
-        src_node->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd.Get());
-        src_node->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd.Get());
+        hr = MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &src_node);
+        if (SUCCEEDED(hr)) hr = src_node->SetUnknown(MF_TOPONODE_SOURCE, source.Get());
+        if (SUCCEEDED(hr))
+            hr = src_node->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd.Get());
+        if (SUCCEEDED(hr)) hr = src_node->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd.Get());
+        if (FAILED(hr)) return fail_open();
 
         Microsoft::WRL::ComPtr<IMFTopologyNode> out_node;
-        MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &out_node);
-        out_node->SetObject(activate.Get());
+        hr = MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &out_node);
+        if (SUCCEEDED(hr)) hr = out_node->SetObject(activate.Get());
+        if (FAILED(hr)) return fail_open();
 
-        topology->AddNode(src_node.Get());
-        topology->AddNode(out_node.Get());
-        src_node->ConnectOutput(0, out_node.Get(), 0);
+        hr = topology->AddNode(src_node.Get());
+        if (SUCCEEDED(hr)) hr = topology->AddNode(out_node.Get());
+        if (SUCCEEDED(hr)) hr = src_node->ConnectOutput(0, out_node.Get(), 0);
+        if (FAILED(hr)) return fail_open();
+        ++connected_streams;
+    }
+    if (connected_streams == 0) {
+        CL_ERROR("Player", "clip has no playable audio or video stream");
+        return fail_open();
     }
 
     hr = session_->SetTopology(0, topology.Get());
     if (FAILED(hr)) {
         CL_ERROR("Player", "SetTopology failed (hr=" + hr_hex(hr) + ")");
-        return false;
+        return fail_open();
     }
 
     Microsoft::WRL::ComPtr<IMFSimpleAudioVolume> vol;
@@ -131,7 +163,7 @@ bool VideoPlayer::open(HWND video_hwnd, const std::wstring& url) {
     hr = start_session(nullptr);
     if (FAILED(hr)) {
         CL_ERROR("Player", "Start failed (hr=" + hr_hex(hr) + ")");
-        return false;
+        return fail_open();
     }
     playing_ = true;
     CL_INFO("Player", "opened (" + std::to_string(duration_ms_) + " ms)");
@@ -141,16 +173,18 @@ bool VideoPlayer::open(HWND video_hwnd, const std::wstring& url) {
 void VideoPlayer::close() {
     if (session_) {
         session_->Stop();
-        session_->Close();
-        // MF requires waiting for MESessionClosed before releasing the session.
-        for (int i = 0; i < 50; ++i) {
-            Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
-            if (SUCCEEDED(session_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev))) {
-                MediaEventType type = MEUnknown;
-                ev->GetType(&type);
-                if (type == MESessionClosed) break;
+        const HRESULT close_hr = session_->Close();
+        if (SUCCEEDED(close_hr)) {
+            // MF requires waiting for MESessionClosed before releasing the session.
+            for (int i = 0; i < 50; ++i) {
+                Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
+                if (SUCCEEDED(session_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev))) {
+                    MediaEventType type = MEUnknown;
+                    ev->GetType(&type);
+                    if (type == MESessionClosed) break;
+                }
+                Sleep(10);
             }
-            Sleep(10);
         }
         session_->Shutdown();
         session_.Reset();
@@ -158,6 +192,7 @@ void VideoPlayer::close() {
     volume_.Reset();
     playing_ = false;
     ended_ = false;
+    duration_ms_ = 0;
     current_path_.clear();
     hwnd_ = nullptr;
     if (mf_initialized_) {
@@ -227,8 +262,19 @@ int64_t VideoPlayer::position_ms() {
     Microsoft::WRL::ComPtr<IMFClock> clock;
     if (SUCCEEDED(session_->GetClock(&clock))) {
         MFTIME time = 0;
+        Microsoft::WRL::ComPtr<IMFPresentationClock> presentation_clock;
+        if (SUCCEEDED(clock.As(&presentation_clock)) &&
+            SUCCEEDED(presentation_clock->GetTime(&time))) {
+            int64_t position = static_cast<int64_t>(time / 10'000);
+            if (position < 0) position = 0;
+            if (duration_ms_ > 0) position = std::min(position, duration_ms_);
+            return position;
+        }
         if (SUCCEEDED(clock->GetCorrelatedTime(0, &time, nullptr))) {
-            return static_cast<int64_t>(time / 10000);
+            int64_t position = static_cast<int64_t>(time / 10'000);
+            if (position < 0) position = 0;
+            if (duration_ms_ > 0) position = std::min(position, duration_ms_);
+            return position;
         }
     }
     return 0;

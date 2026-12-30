@@ -70,7 +70,7 @@ add_library(cliplite_media STATIC
 )
 target_link_libraries(cliplite_media PUBLIC
     cliplite_core
-    d3d11 dxgi mf mfplat mfreadwrite mfuuid ole32 mmdevapi version windowscodecs dwmapi
+    d3d11 dxgi mf mfplat mfreadwrite mfuuid wmcodecdspuuid strmiids ole32 mmdevapi version windowscodecs dwmapi
 )
 target_include_directories(cliplite_media PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include

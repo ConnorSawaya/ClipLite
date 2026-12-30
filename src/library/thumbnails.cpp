@@ -5,8 +5,10 @@
 #include <mfreadwrite.h>
 #include <propvarutil.h>
 #include <shlobj.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -75,15 +77,14 @@ void nv12_to_bgra(const uint8_t* nv12, int w, int h, uint8_t* bgra) {
 }
 
 std::wstring known_local_app_data() {
-    PWSTR raw = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw))) {
-        std::wstring dir(raw);
-        CoTaskMemFree(raw);
-        return dir;
-    }
     wchar_t buf[MAX_PATH]{};
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    return (n > 0 && n < MAX_PATH) ? std::wstring(buf) : std::wstring(L".");
+    if (n > 0 && n < MAX_PATH) return buf;
+    PWSTR raw = nullptr;
+    std::wstring dir = L".";
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &raw))) dir = raw;
+    CoTaskMemFree(raw);
+    return dir;
 }
 
 std::filesystem::path thumb_cache_dir() {
@@ -324,6 +325,142 @@ std::wstring cached_thumbnail_file_at(const std::wstring& path, int width, int h
     } catch (...) {
         return {};
     }
+}
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+std::filesystem::path picture_file(const std::wstring& path, int width) {
+    const FILETIME ft = source_write_time(path);
+    const std::wstring key =
+        path + L"|" +
+        std::to_wstring(static_cast<uint64_t>(ft.dwHighDateTime) << 32 | ft.dwLowDateTime);
+    wchar_t name[64]{};
+    swprintf_s(name, L"%016llX_%d.jpg",
+               static_cast<unsigned long long>(std::hash<std::wstring>{}(key)), width);
+    return thumb_cache_dir() / name;
+}
+
+bool write_jpeg(const std::filesystem::path& file, const uint8_t* bgrx, UINT w, UINT h,
+                UINT stride) {
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    ComPtr<IWICBitmap> bitmap;
+    ComPtr<IWICFormatConverter> bgr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(file.c_str(), GENERIC_WRITE)) ||
+        FAILED(factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder)) ||
+        FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+        FAILED(frame->SetSize(w, h)) ||
+        FAILED(factory->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppBGR, stride,
+                                               stride * h, const_cast<BYTE*>(bgrx), &bitmap)) ||
+        FAILED(factory->CreateFormatConverter(&bgr)) ||
+        FAILED(bgr->Initialize(bitmap.Get(), GUID_WICPixelFormat24bppBGR,
+                               WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    WICPixelFormatGUID format = GUID_WICPixelFormat24bppBGR;
+    return SUCCEEDED(frame->SetPixelFormat(&format)) &&
+           SUCCEEDED(frame->WriteSource(bgr.Get(), nullptr)) && SUCCEEDED(frame->Commit()) &&
+           SUCCEEDED(encoder->Commit());
+}
+
+// Lets Windows decode, scale and convert one picture: it knows the clip's colour
+// space, and no full-size RGB copy is needed.
+bool make_picture(const std::wstring& path, int width, const std::filesystem::path& file) {
+    ComPtr<IMFAttributes> options;
+    ComPtr<IMFSourceReader> reader;
+    if (FAILED(MFCreateAttributes(&options, 1))) return false;
+    options->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
+    if (FAILED(MFCreateSourceReaderFromURL(path.c_str(), options.Get(), &reader))) return false;
+    const DWORD video = static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+    reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+    reader->SetStreamSelection(video, TRUE);
+
+    ComPtr<IMFMediaType> native;
+    UINT32 w = 0, h = 0;
+    if (FAILED(reader->GetNativeMediaType(video, 0, &native)) ||
+        FAILED(MFGetAttributeSize(native.Get(), MF_MT_FRAME_SIZE, &w, &h)) || !w || !h) {
+        return false;
+    }
+    const UINT32 tw = std::min<UINT32>(static_cast<UINT32>(width), w) & ~1u;
+    const UINT32 th = std::max<UINT32>(2, static_cast<UINT32>(static_cast<uint64_t>(tw) * h / w) & ~1u);
+    ComPtr<IMFMediaType> type;
+    MFCreateMediaType(&type);
+    type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    MFSetAttributeSize(type.Get(), MF_MT_FRAME_SIZE, tw, th);
+    if (FAILED(reader->SetCurrentMediaType(video, nullptr, type.Get()))) return false;
+
+    // People save a clip right after something happened, so look near its end.
+    PROPVARIANT value;
+    PropVariantInit(&value);
+    if (SUCCEEDED(reader->GetPresentationAttribute(
+            static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION, &value))) {
+        PROPVARIANT at;
+        PropVariantInit(&at);
+        at.vt = VT_I8;
+        at.hVal.QuadPart = static_cast<LONGLONG>(value.uhVal.QuadPart / 4 * 3);
+        reader->SetCurrentPosition(GUID_NULL, at);
+    }
+    PropVariantClear(&value);
+
+    ComPtr<IMFSample> sample;
+    for (int i = 0; i < 100 && !sample; ++i) {
+        DWORD stream = 0, flags = 0;
+        LONGLONG time = 0;
+        if (FAILED(reader->ReadSample(video, 0, &stream, &flags, &time, &sample)) ||
+            (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR))) {
+            break;
+        }
+    }
+    ComPtr<IMFMediaBuffer> buffer;
+    ComPtr<IMF2DBuffer> flat;
+    BYTE* top = nullptr;
+    LONG pitch = 0;
+    if (!sample || FAILED(sample->GetBufferByIndex(0, &buffer)) || FAILED(buffer.As(&flat)) ||
+        FAILED(flat->Lock2D(&top, &pitch))) {
+        return false;
+    }
+    std::vector<uint8_t> pixels(static_cast<size_t>(tw) * th * 4);
+    for (UINT32 y = 0; y < th; ++y)
+        std::memcpy(pixels.data() + static_cast<size_t>(y) * tw * 4,
+                    top + static_cast<ptrdiff_t>(y) * pitch, static_cast<size_t>(tw) * 4);
+    flat->Unlock2D();
+
+    std::filesystem::path fresh = file;
+    fresh += L".new";
+    std::error_code ec;
+    if (!write_jpeg(fresh, pixels.data(), tw, th, tw * 4)) {
+        std::filesystem::remove(fresh, ec);
+        return false;
+    }
+    std::filesystem::rename(fresh, file, ec);
+    return !ec;
+}
+
+}  // namespace
+
+std::wstring cached_clip_picture(const std::wstring& path, int width) {
+    const std::filesystem::path file = picture_file(path, width);
+    std::error_code ec;
+    return std::filesystem::exists(file, ec) ? file.wstring() : std::wstring();
+}
+
+std::wstring clip_picture(const std::wstring& path, int width) {
+    const std::filesystem::path file = picture_file(path, width);
+    std::error_code ec;
+    if (std::filesystem::exists(file, ec)) return file.wstring();
+    if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return {};
+    const bool made = make_picture(path, width, file);
+    MFShutdown();
+    return made ? file.wstring() : std::wstring();
 }
 
 }  // namespace cliplite::library

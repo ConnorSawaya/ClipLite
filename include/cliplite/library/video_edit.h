@@ -41,6 +41,7 @@ struct EditOptions {
     // 1 medium (default), 2 high: bitrate multiplier on the area formula.
     int out_height = 0;
     int out_fps = 0;
+    uint32_t video_bitrate_bps = 0;  // 0 uses the editor's pixel-based default
     int quality = 1;
     // Text overlays (edit_project_video only): blended after scale, under
     // fades, each within its output-timeline range.
@@ -81,7 +82,8 @@ struct ProjectSegment {
 // the output timeline. mix_pcm, when set, must cover the CONCATENATED timeline
 // from 0 (callers slice per-segment source audio, resample by speed, and
 // concatenate first). Progress spans the whole timeline; cancel/cleanup
-// matches edit_video.
+// matches edit_video. A speed-adjusted segment needs that processed audio mix
+// or force_video_only: compressed passthrough cannot stretch audio in time.
 bool edit_project_video(const std::vector<ProjectSegment>& segments, const std::wstring& output,
                         const EditOptions& opts,
                         const std::function<bool(int)>& progress);
